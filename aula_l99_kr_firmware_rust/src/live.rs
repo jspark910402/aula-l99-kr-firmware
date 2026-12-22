@@ -1,0 +1,118 @@
+//! 편집기가 켜져 있는 동안 키보드에 계속 보내는 값. 하나씩 따로 켜고 끈다.
+use crate::{keyboard, monitor::{Load, Monitor}, weather::{self, Weather}};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread, time::{Duration, Instant}};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Live {
+    /// PC 상태를 보내는가.
+    pub status: bool,
+    /// 날씨를 받을 지역. 없으면 날씨를 받지 않는다.
+    pub city: Option<String>,
+}
+
+/// 제조사 프로그램은 1초마다 보낸다. 다른 전송을 막지 않도록 조금 느리게 한다.
+const PERIOD: Duration = Duration::from_secs(3);
+const RETRY: Duration = Duration::from_secs(10);
+const WEATHER_PERIOD: Duration = Duration::from_secs(30 * 60);
+const WEATHER_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// 뒤에서 도는 일. 버리면 곧 멈춘다.
+pub struct Worker(Arc<AtomicBool>);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+impl Worker {
+    pub(crate) fn start(work: impl FnOnce(&Stop) + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Stop(stop.clone());
+        thread::spawn(move || work(&seen));
+        Self(stop)
+    }
+}
+
+pub(crate) struct Stop(Arc<AtomicBool>);
+impl Stop {
+    pub fn asked(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+    /// 멈추라는 말이 없으면 기다린 뒤 참.
+    pub fn wait(&self, time: Duration) -> bool {
+        let until = Instant::now() + time;
+        while !self.asked() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        false
+    }
+}
+
+/// 마지막으로 보낸 값과 날씨, 또는 보내지 못한 이유.
+pub struct Report { pub load: Load, pub weather: Option<Result<Weather, String>>, pub sent: Result<(), String> }
+
+/// PC 상태와 날씨를 보내기 시작한다. 시계도 함께 맞춰진다.
+pub fn status(city: Option<String>, report: impl Fn(Report) + Send + 'static) -> Worker {
+    Worker::start(move |stop| {
+        let weather = Arc::new(Mutex::new(None));
+        // 날씨 서버가 느려도 PC 상태는 계속 보낸다.
+        let _weather = city.map(|city| {
+            let weather = weather.clone();
+            Worker::start(move |stop| loop {
+                let fresh = weather::fetch(&city).map_err(|e| format!("{e:#}"));
+                let period = if fresh.is_ok() { WEATHER_PERIOD } else { WEATHER_RETRY };
+                let mut last = weather.lock().unwrap();
+                // 잠깐 받지 못하면 전의 값을 그대로 쓴다.
+                if fresh.is_ok() || !matches!(*last, Some(Ok(_))) {
+                    *last = Some(fresh);
+                }
+                drop(last);
+                if !stop.wait(period) {
+                    return;
+                }
+            })
+        });
+        let Ok(monitor) = Monitor::new() else {
+            return report(Report { load: Load::default(), weather: None, sent: Err("PC 상태를 읽을 수 없습니다.".into()) });
+        };
+        let mut pause = Duration::from_secs(1);
+        while stop.wait(pause) {
+            pause = PERIOD;
+            if keyboard::is_paused() {
+                continue;
+            }
+            let (load, weather) = (monitor.read(), weather.lock().unwrap().clone());
+            let sent = keyboard::send_status(load, weather.as_ref().and_then(|w| w.as_ref().ok()).copied()).map_err(|e| format!("{e:#}"));
+            if sent.is_err() {
+                pause = RETRY;
+            }
+            report(Report { load, weather, sent });
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_stops_when_dropped() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = Worker::start(move |stop| {
+            while stop.wait(Duration::from_millis(5)) {
+                let _ = send.send(());
+            }
+        });
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(worker);
+        // 멈추면 보내는 쪽이 사라져 기다림이 끝난다.
+        while receive.recv_timeout(Duration::from_secs(5)).is_ok() {}
+        assert_eq!(receive.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
+}

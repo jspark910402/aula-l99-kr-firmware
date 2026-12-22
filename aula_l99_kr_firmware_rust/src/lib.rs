@@ -11,8 +11,10 @@ pub mod keyboard;
 pub mod keymap;
 pub mod launch;
 pub mod layout;
+pub mod live;
 pub mod media;
 pub mod modern;
+pub mod monitor;
 pub mod panel;
 pub mod pixels;
 pub mod serial;
@@ -21,6 +23,7 @@ pub mod text;
 pub mod theme;
 pub mod updater;
 pub mod video;
+pub mod weather;
 
 /// 널 종료 UTF-16 문자열.
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {

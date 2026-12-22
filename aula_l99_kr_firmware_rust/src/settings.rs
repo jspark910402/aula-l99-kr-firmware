@@ -1,5 +1,5 @@
 //! 프로그램 폴더의 `data`에 저장하는 설정과 사용자 아이콘.
-use crate::{glyphs, keymap::Map, home::{Home, MENU}, theme::{Color, Theme}};
+use crate::{glyphs, home::{Home, MENU}, keymap::Map, live::Live, theme::{Color, Theme}};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{ErrorKind, Write}, path::{Path, PathBuf}, time::SystemTime};
@@ -56,12 +56,15 @@ pub struct Settings {
     /// 바꾼 키. 키보드에서 읽어 올 수 없어 여기에만 있다.
     #[serde(default)]
     pub keymap: Map,
+    /// 키보드에 계속 보내는 값.
+    #[serde(default)]
+    pub live: Live,
 }
 const VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), keys: Keys::default(), keymap: Map::new() }
+        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), keys: Keys::default(), keymap: Map::new(), live: Live::default() }
     }
 }
 

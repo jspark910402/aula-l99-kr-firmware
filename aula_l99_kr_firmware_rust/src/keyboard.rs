@@ -1,8 +1,8 @@
 //! 시간, 조명, 절전·응답 속도, 키 설정을 키보드에 보낸다. 화면이 아니라 키보드 본체의 USB HID 채널을 쓰며, 유선 연결만 지원한다.
 //! 형식은 gavindi/Aula_L99_Linux(GPL-2.0)의 분석을 따른다.
-use crate::{keymap::{self, Map}, settings::Keys, wide};
+use crate::{keymap::{self, Map}, monitor::Load, settings::Keys, weather::Weather, wide};
 use anyhow::{Context, Result, bail, ensure};
-use std::{thread::sleep, time::Duration};
+use std::{sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread::sleep, time::Duration};
 use windows::Win32::{
     Devices::{DeviceAndDriverInstallation::*, HumanInterfaceDevice::*},
     Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, SYSTEMTIME},
@@ -27,21 +27,35 @@ pub const EFFECTS: [&str; 20] = [
 /// 절전 시간의 순서가 곧 보내는 값이다.
 pub const SLEEP: [&str; 4] = ["안 함", "1분", "5분", "30분"];
 
+/// 화면을 기록하는 동안에는 계속 보내던 값을 멈춘다.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+pub fn pause(on: bool) {
+    PAUSED.store(on, Relaxed);
+}
+pub fn is_paused() -> bool {
+    PAUSED.load(Relaxed)
+}
+/// 한 묶음을 다 보낼 때까지 다른 묶음이 끼어들지 못하게 한다.
+static TURN: Mutex<()> = Mutex::new(());
+
 fn command(code: u8, blocks: u8) -> [u8; PACKET] {
     let mut p = [0; PACKET];
     (p[0], p[1], p[8]) = (4, code, blocks);
     p
 }
 
-/// 같은 묶음에 있는 PC 상태·날씨 칸(13~21)은 빼고 보낼 방법이 없어 0이 된다.
-/// AULA 프로그램이 켜져 있으면 곧 다시 채운다.
-fn time_block(t: &SYSTEMTIME) -> [u8; PACKET] {
+/// 시계와 PC 상태·날씨(13~21번)는 한 묶음이라 따로 보낼 수 없다.
+/// 키보드는 영하의 기온을 보여 주지 못한다(-1이 55로 나온다). 그래서 0으로 보낸다.
+fn time_block(t: &SYSTEMTIME, load: Load, weather: Weather) -> [u8; PACKET] {
     let mut p = [0; PACKET];
     let fields = [t.wYear - 2000, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond];
     p[1] = 1;
     p[2] = 0x5a;
     fields.iter().zip(&mut p[3..]).for_each(|(v, b)| *b = *v as u8);
     p[10] = t.wDayOfWeek as u8;
+    let degrees = |t: i32| t.clamp(0, 99) as u8;
+    p[13..22].copy_from_slice(&[load.cpu, load.cpu_heat, load.gpu, load.gpu_heat,
+        degrees(weather.now), degrees(weather.high), degrees(weather.low), weather.sky, weather.humidity]);
     p[62..].copy_from_slice(&[0xaa, 0x55]);
     p
 }
@@ -136,8 +150,17 @@ impl Keyboard {
     }
 }
 
+/// 개발 중에 키보드를 건드리지 않고 화면만 볼 때 쓴다.
+fn offline() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("L99_OFFLINE").is_some()
+}
+
 /// 묶음을 순서대로 보내고 확정한다. 중간에 실패하면 확정하지 않고 멈추며, 다시 보내지 않는다.
 fn send(request: [u8; PACKET], blocks: &[[u8; PACKET]]) -> Result<()> {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    if offline() {
+        return Ok(());
+    }
     let keyboard = Keyboard::open()?;
     keyboard.command(command(BEGIN, 0))?;
     keyboard.command(request)?;
@@ -150,7 +173,12 @@ fn send(request: [u8; PACKET], blocks: &[[u8; PACKET]]) -> Result<()> {
 }
 
 pub fn sync_time() -> Result<()> {
-    send(command(SET_TIME, 1), &[time_block(&unsafe { GetLocalTime() })])
+    send_status(Load::default(), None)
+}
+
+/// 지금 시각과 함께 PC 상태와 날씨를 보낸다. 없는 값은 0으로 보인다.
+pub fn send_status(load: Load, weather: Option<Weather>) -> Result<()> {
+    send(command(SET_TIME, 1), &[time_block(&unsafe { GetLocalTime() }, load, weather.unwrap_or_default())])
 }
 
 pub fn set_light(keys: &Keys) -> Result<()> {
@@ -179,11 +207,13 @@ mod tests {
 
     #[test]
     fn block_matches_vendor_capture() {
-        // save_to_gif_16.pcapng: 2026-08-01(토) 05:14:50. 13번부터는 PC 상태·날씨.
+        // save_to_gif_16.pcapng: 2026-08-01(토) 05:14:50, CPU 6% 44℃, GPU 6% 40℃, 26℃(34/25), 구름, 습도 95%.
         let t = SYSTEMTIME { wYear: 2026, wMonth: 8, wDayOfWeek: 6, wDay: 1, wHour: 5, wMinute: 14, wSecond: 50, wMilliseconds: 0 };
-        let block = time_block(&t);
-        assert_eq!(block[..13], [0, 1, 0x5a, 0x1a, 8, 1, 5, 0x0e, 0x32, 0, 6, 0, 0]);
-        assert_eq!(block[13..62], [0; 49]);
+        let (load, weather) = (Load { cpu: 6, cpu_heat: 44, gpu: 6, gpu_heat: 40 }, Weather { now: 26, high: 34, low: 25, sky: 0, humidity: 95 });
+        let block = time_block(&t, load, weather);
+        assert_eq!(block[..22], [0, 1, 0x5a, 0x1a, 8, 1, 5, 0x0e, 0x32, 0, 6, 0, 0, 6, 0x2c, 6, 0x28, 0x1a, 0x22, 0x19, 0, 0x5f]);
+        assert_eq!(block[22..62], [0; 40]);
+        assert_eq!(time_block(&t, load, Weather { now: -4, high: 2, low: -8, ..weather })[17..20], [0, 2, 0]);
         assert_eq!(block[62..], [0xaa, 0x55]);
         assert_eq!(command(SET_TIME, 1)[..9], [4, 0x28, 0, 0, 0, 0, 0, 0, 1]);
     }

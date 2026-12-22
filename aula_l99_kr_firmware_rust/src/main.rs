@@ -11,6 +11,7 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
     cut::Cut,
+    live, monitor::Load, weather::{self, SKIES},
     deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, media::{self, Fit, Media, Slot}, modern, panel,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
@@ -58,12 +59,15 @@ const PAGE_THEME: i32 = 132;
 const THEME_RESET: i32 = 133;
 const PAGE_LIGHT: i32 = 134;
 const PAGE_KEYS: i32 = 135;
+const PAGE_LIVE: i32 = 136;
 const VIEW: i32 = 140;
 /// 홈 배열: 한 줄의 버튼 수, 아래 막대의 버튼.
 const COLUMN: i32 = 150;
 const BAR_BUTTON: i32 = 155;
 const HIDE: i32 = 160;
 const LAYOUT_RESET: i32 = 161;
+const STATUS_ON: i32 = 170;
+const CITY: i32 = 171;
 const EFFECT: i32 = 300;
 const BRIGHTNESS: i32 = 320;
 const SPEED: i32 = 330;
@@ -76,6 +80,8 @@ const KEY_DEFAULT: i32 = 372;
 const KEY_IMPORT: i32 = 373;
 const KEY_CLEAR: i32 = 374;
 const SEND_MAP: i32 = 375;
+/// 지역 목록. 첫 칸은 날씨를 받지 않는 것이다.
+const CITIES: i32 = 400;
 const TRAY_OPEN: i32 = 200;
 const TRAY_EXIT: i32 = 201;
 
@@ -99,20 +105,24 @@ const EDIT: &[Page] = &[Page::Deck, Page::Home];
 const HOME: &[Page] = &[Page::Home];
 const THEME: &[Page] = &[Page::Theme];
 const LIGHT: &[Page] = &[Page::Light];
+const LIVE: &[Page] = &[Page::Live];
 const REMAP: &[Page] = &[Page::Keys];
 const DESIGN: &[Page] = &[Page::Deck, Page::Home, Page::Theme];
-const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::Light, Page::Keys];
+const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::Light, Page::Keys, Page::Live];
 /// 테마 화면에서 미리 볼 키보드 화면. `VIEW + 순서`가 버튼 번호다.
 const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator", "music", "live"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 51] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 54] = [
     (PAGE_DECK, ALL, "바로가기", (-94, 20, 84, 42)),
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
     (PAGE_SCREEN, ALL, "화면", (-94, 170, 84, 42)),
     (PAGE_LIGHT, ALL, "조명", (-94, 220, 84, 42)),
     (PAGE_KEYS, ALL, "키 설정", (-94, 270, 84, 42)),
+    (PAGE_LIVE, ALL, "실시간", (-94, 320, 84, 42)),
+    (STATUS_ON, LIVE, "보내기", (758, 114, 90, 34)),
+    (CITY, LIVE, "지역", (758, 188, 90, 34)),
     (KEY_OFF, REMAP, "사용 안 함", (652, 312, 104, 32)),
     (KEY_DEFAULT, REMAP, "원래대로", (764, 312, 104, 32)),
     (KEY_IMPORT, REMAP, "AULA 설정 가져오기", (20, 734, 170, 38)),
@@ -181,7 +191,7 @@ fn controls() -> Vec<(i32, &'static [Page], &'static str, Area)> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Deck, Home, Theme, Screen, Light, Keys }
+enum Page { Deck, Home, Theme, Screen, Light, Keys, Live }
 
 enum Event {
     Show,
@@ -198,6 +208,7 @@ enum Event {
     Sent(Result<String>),
     TimeSet(Result<()>),
     KeysSet(&'static str, Result<()>),
+    Status(live::Report),
 }
 
 /// 작업 스레드에서 창으로 이벤트를 보낸다.
@@ -241,7 +252,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || matches!(id, BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || matches!(id, STATUS_ON | CITY | PAGE_LIVE | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -304,6 +315,9 @@ struct App {
     /// 창을 닫아도 켜져 있다고 알렸는가.
     told: Cell<bool>,
     tray: Cell<bool>,
+    /// 보내고 있는 PC 상태와 마지막 결과.
+    feed: RefCell<Option<live::Worker>>,
+    report: RefCell<Option<live::Report>>,
     taskbar_created: u32,
 }
 
@@ -601,6 +615,7 @@ impl App {
     // ── 키보드에 적용 ──
     fn set_busy(&self, busy: bool) {
         self.busy.set(busy);
+        keyboard::pause(busy || self.updater.get());
         for id in [CONNECT, APPLY, APPLY_ALL, TIME, PICK, TO_BACKGROUND, TO_PHOTO, TO_GIF, FILL, CONTAIN] {
             unsafe { let _ = EnableWindow(self.control(id), !busy); }
         }
@@ -671,6 +686,7 @@ impl App {
     fn open_updater(&self, exe: &Path) -> Result<()> {
         let process = run_updater(exe)?.0 as isize;
         self.updater.set(true);
+        keyboard::pause(true);
         self.set_status("화면을 끄고(Fn+스페이스 5초) 업데이터의 Start를 누르세요. OK가 보이면 업데이터를 닫고 키보드를 껐다 켜세요.");
         let poster = self.poster();
         std::thread::spawn(move || {
@@ -700,7 +716,7 @@ impl App {
         self.update_edit();
         *self.chrome.borrow_mut() = None;
         unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
-        for id in [PAGE_DECK, PAGE_HOME, PAGE_THEME, PAGE_SCREEN, PAGE_LIGHT, PAGE_KEYS] {
+        for id in [PAGE_DECK, PAGE_HOME, PAGE_THEME, PAGE_SCREEN, PAGE_LIGHT, PAGE_KEYS, PAGE_LIVE] {
             unsafe { let _ = InvalidateRect(Some(self.control(id)), None, false); }
         }
     }
@@ -941,6 +957,35 @@ impl App {
         self.begin("키 설정을 키보드에 보내는 중입니다…", move |_| Event::KeysSet("키", guarded(|| keyboard::set_keys(&map))));
     }
 
+    /// 설정대로 보내기를 시작하거나 멈춘다.
+    fn feed(&self) {
+        let live = self.model.borrow().live.clone();
+        *self.feed.borrow_mut() = None;
+        *self.report.borrow_mut() = None;
+        if live.status {
+            let poster = self.poster();
+            *self.feed.borrow_mut() = Some(live::status(live.city, move |report| poster.send(Event::Status(report))));
+        }
+        self.live_changed();
+        const PAGE: usize = 5;
+        if self.busy.get() || self.page.get() != Page::Live {
+            return;
+        }
+        let shown = self.model.borrow().layout.order.contains(&PAGE);
+        self.set_status(match (self.model.borrow().live.status, shown) {
+            (false, _) => "보내기를 껐습니다.",
+            (true, true) => "키보드 홈에서 실시간을 누르면 보입니다.",
+            (true, false) => "키보드 홈에 실시간 버튼이 빠져 있습니다. 홈 메뉴에서 실시간을 넣고 키보드에 적용하세요.",
+        });
+    }
+
+    fn live_changed(&self) {
+        if self.page.get() == Page::Live {
+            self.redraw(CARD);
+            unsafe { let _ = InvalidateRect(Some(self.control(STATUS_ON)), None, false); }
+        }
+    }
+
     fn set_time(&self) {
         self.begin("키보드 시간을 맞추는 중입니다…", |_| Event::TimeSet(guarded(keyboard::sync_time)));
     }
@@ -1042,7 +1087,7 @@ impl App {
             Event::TimeSet(result) => {
                 self.set_busy(false);
                 match result {
-                    Ok(()) => self.set_status("키보드 시간을 PC 시간으로 맞췄습니다. PC 상태·날씨 숫자는 AULA 프로그램이 다시 보낼 때까지 0으로 보일 수 있습니다."),
+                    Ok(()) => self.set_status("키보드 시간을 PC 시간으로 맞췄습니다."),
                     Err(e) => {
                         self.set_status("시간을 맞추지 못했습니다.");
                         self.error("시간 맞추기 실패", &e);
@@ -1059,8 +1104,16 @@ impl App {
                     }
                 }
             }
+            Event::Status(report) => {
+                // 끈 뒤에 늦게 온 것은 버린다.
+                if self.feed.borrow().is_some() {
+                    *self.report.borrow_mut() = Some(report);
+                    self.live_changed();
+                }
+            }
             Event::UpdaterClosed => {
                 self.updater.set(false);
+                keyboard::pause(self.busy.get());
                 self.connect();
                 self.set_status("업데이터를 닫았습니다. OK를 봤다면 키보드를 껐다 켜세요. 새 화면이 나옵니다.");
                 if !keep::slots(&self.root).is_empty() {
@@ -1169,6 +1222,24 @@ impl App {
             SEND_LIGHT => self.send_keys("조명", keyboard::set_light),
             SEND_POWER => self.send_keys("절전·응답 속도", keyboard::set_power),
             PAGE_KEYS => self.show_page(Page::Keys),
+            PAGE_LIVE => self.show_page(Page::Live),
+            STATUS_ON => {
+                self.model.borrow_mut().live.status ^= true;
+                self.feed();
+            }
+            CITY => {
+                let items: Vec<_> = std::iter::once("날씨 받지 않기").chain(weather::CITIES.iter().map(|c| c.0)).zip(CITIES..).map(|(name, id)| (id, name)).collect();
+                tray_menu(self.hwnd, &items);
+            }
+            _ if (CITIES..=CITIES + weather::CITIES.len() as i32).contains(&id) => {
+                let city = (id - CITIES).checked_sub(1).and_then(|i| weather::CITIES.get(i as usize)).map(|c| c.0.to_owned());
+                {
+                    let live = &mut self.model.borrow_mut().live;
+                    live.status |= city.is_some();
+                    live.city = city;
+                }
+                self.feed();
+            }
             KEY_OFF => self.bind_key(Some(Bind::Off)),
             KEY_DEFAULT => self.bind_key(None),
             KEY_IMPORT => self.import_keys(),
@@ -1345,6 +1416,7 @@ impl App {
             Page::Screen => self.paint_screen(dc),
             Page::Light => self.paint_light(dc),
             Page::Keys => self.paint_keys(dc),
+            Page::Live => self.paint_live(dc),
         }
         let theme = self.theme.borrow();
         theme.text(dc, Font::Body, FG, self.below(STATUS), &self.status.borrow(), DT_WORDBREAK);
@@ -1434,6 +1506,37 @@ impl App {
         theme.text(dc, Font::Small, MUTED, (20, 666, 350, 62), "키보드의 현재 키 설정은 읽어 올 수 없습니다. 적용하면 이 화면의 내용으로 모두 바뀌고, AULA 프로그램을 켜면 그쪽 설정으로 다시 바뀔 수 있습니다.", DT_WORDBREAK);
     }
 
+    fn paint_live(&self, dc: HDC) {
+        let view = self.model.borrow().theme.image("live");
+        let live = self.model.borrow().live.clone();
+        let report = self.report.borrow();
+        let theme = self.theme.borrow();
+        theme.text(dc, Font::Title, FG, (396, 22, 472, 36), "실시간", DT_LEFT);
+        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "PC의 상태와 날씨를 키보드의 실시간 화면에 보냅니다.", DT_LEFT);
+        theme.text(dc, Font::Bold, FG, (416, 116, 330, 24), "PC 상태", DT_LEFT);
+        let (text, color) = match report.as_ref() {
+            _ if !live.status => ("꺼져 있습니다".into(), MUTED),
+            None => ("PC 상태를 읽는 중입니다…".into(), MUTED),
+            Some(live::Report { sent: Err(e), .. }) => (e.clone(), ACCENT),
+            Some(live::Report { load: Load { cpu, cpu_heat, gpu, gpu_heat }, .. }) => (format!("CPU {cpu}% · {cpu_heat}℃     GPU {gpu}% · {gpu_heat}℃"), GREEN),
+        };
+        theme.text(dc, Font::Small, color, (416, 142, 330, 36), &text, DT_WORDBREAK);
+        theme.text(dc, Font::Bold, FG, (416, 190, 330, 24), &live.city.as_ref().map_or("날씨".into(), |c| format!("날씨 · {c}")), DT_LEFT);
+        let (text, color) = match report.as_ref().and_then(|r| r.weather.as_ref()) {
+            _ if live.city.is_none() => ("지역을 고르면 30분마다 받아 옵니다".into(), MUTED),
+            _ if !live.status => ("PC 상태 보내기를 켜면 함께 보냅니다".into(), MUTED),
+            None => ("날씨를 받는 중입니다…".into(), MUTED),
+            Some(Err(e)) => (e.clone(), ACCENT),
+            Some(Ok(w)) => (format!("{} {}℃ (최고 {} · 최저 {}) · 습도 {}%", SKIES[w.sky as usize], w.now, w.high, w.low, w.humidity), GREEN),
+        };
+        theme.text(dc, Font::Small, color, (416, 216, 330, 36), &text, DT_WORDBREAK);
+        theme.text(dc, Font::Small, MUTED, (396, 404, 472, 54), "유선(USB) 연결이고 편집기가 켜져 있는 동안에만 보냅니다. 키보드는 영하의 기온을 표시하지 못해 0으로 나옵니다. AULA 프로그램과 함께 쓰면 값이 서로 바뀝니다. 날씨 제공: Open-Meteo.com", DT_WORDBREAK);
+        match view {
+            Ok(view) => blit(dc, &view, theme.rect(SCREEN)),
+            Err(e) => theme.text(dc, Font::Body, MUTED, DROP_HINT, &format!("{e:#}"), DT_WORDBREAK),
+        }
+    }
+
     fn paint_light(&self, dc: HDC) {
         let theme = self.theme.borrow();
         theme.text(dc, Font::Title, FG, (396, 22, 472, 36), "조명과 절전", DT_LEFT);
@@ -1517,6 +1620,8 @@ impl App {
                 PAGE_SCREEN => self.page.get() == Page::Screen,
                 PAGE_LIGHT => self.page.get() == Page::Light,
                 PAGE_KEYS => self.page.get() == Page::Keys,
+                PAGE_LIVE => self.page.get() == Page::Live,
+                STATUS_ON => self.model.borrow().live.status,
                 EFFECT..SEND_LIGHT => self.key_selected(id),
                 _ if (COLUMN..COLUMN + 3).contains(&id) => self.model.borrow().layout.columns == COLUMNS[(id - COLUMN) as usize],
                 _ if (BAR_BUTTON..BAR_BUTTON + 4).contains(&id) => self.model.borrow().layout.bar[(id - BAR_BUTTON) as usize],
@@ -1650,7 +1755,7 @@ impl App {
                         self.open_media(path);
                         return Some(LRESULT(0));
                     }
-                    if matches!(self.page.get(), Page::Home | Page::Theme | Page::Light | Page::Keys) {
+                    if matches!(self.page.get(), Page::Home | Page::Theme | Page::Light | Page::Keys | Page::Live) {
                         return Some(LRESULT(0));
                     }
                     self.set_target(self.slot_at(p.x, p.y).unwrap_or(self.selected.get()), &path);
@@ -1775,6 +1880,8 @@ fn run() -> Result<()> {
             autostart: Cell::new(desktop::starts_with_windows()),
             told: Cell::new(false),
             tray: Cell::new(false),
+            feed: RefCell::new(None),
+            report: RefCell::new(None),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         APP.with(|cell| { let _ = cell.set(app); });
@@ -1790,6 +1897,7 @@ fn run() -> Result<()> {
             app.add_tray();
             app.set_status(READY);
             app.connect();
+            app.feed();
             DragAcceptFiles(hwnd, true);
             let poster = app.poster();
             instance.on_call(move || poster.send(Event::Show));
@@ -1811,7 +1919,7 @@ fn run() -> Result<()> {
                         app.select_menu(order[(at + by) % order.len()]);
                     };
                     match key {
-                        _ if matches!(page, Page::Screen | Page::Light | Page::Keys) => return false,
+                        _ if matches!(page, Page::Screen | Page::Light | Page::Keys | Page::Live) => return false,
                         _ if page == Page::Theme => return false,
                         VK_NEXT if page == Page::Home => turn(1),
                         VK_PRIOR if page == Page::Home => turn(app.model.borrow().layout.order.len() - 1),

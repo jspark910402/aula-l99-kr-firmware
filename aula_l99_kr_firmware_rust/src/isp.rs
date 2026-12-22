@@ -12,7 +12,7 @@
 //! | `6C` | 주소, 0과 1을 번갈아, 길이, 내용, 이 명령의 CRC | `7C`, 결과(1 이하면 성공) |
 //!
 //! 숫자는 모두 리틀 엔디언이고 CRC는 `layout::crc`다.
-use crate::{layout::{self, BASE, CAPACITY, MEDIA, crc}, serial::{Channel, Port, Progress}, theme::Theme};
+use crate::{layout::{self, BASE, CAPACITY, MEDIA, crc}, serial::{Channel, Port, Progress}, settings::Settings};
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use std::{ops::Range, path::Path, time::{Duration, Instant, SystemTime}};
@@ -213,9 +213,9 @@ fn update<C: Channel>(isp: &mut Isp<C>, image: &[u8], force: bool, progress: Pro
 }
 
 /// 연결된 키보드를 지금 설정과 같게 만든다. `force`면 많이 달라도 묻지 않고 넣는다.
-pub fn apply(root: &Path, theme: &Theme, pictures: &[RgbaImage], force: bool, progress: Progress) -> Result<Outcome> {
+pub fn apply(root: &Path, settings: &Settings, pictures: &[RgbaImage], force: bool, progress: Progress) -> Result<Outcome> {
     let port = Port::find()?; // 화면 파일을 만드는 동안 기다리게 하지 않고 연결부터 본다.
-    let image = layout::compose(root, theme, pictures)?;
+    let image = layout::compose(root, settings, pictures)?;
     update(&mut Isp::open(port)?, &image, force, progress)
 }
 

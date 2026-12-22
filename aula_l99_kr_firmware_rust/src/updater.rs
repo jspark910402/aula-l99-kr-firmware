@@ -2,7 +2,7 @@
 //!
 //! 업데이터는 자기 폴더의 `UartTFT-II_Flash.bin`을 화면에, `HFD_Code_V2.*.bin`이 있으면
 //! 키보드 본체에 기록한다. 그래서 폴더에 다른 `.bin`이 있으면 시작하지 않는다.
-use crate::{layout::{self, sha256}, theme::Theme};
+use crate::{layout::{self, sha256}, settings::Settings};
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use std::{fs, path::{Path, PathBuf}};
@@ -28,7 +28,7 @@ fn copy_program(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// 실행할 업데이터의 경로를 돌려준다.
-pub fn prepare(root: &Path, theme: &Theme, pictures: &[RgbaImage]) -> Result<PathBuf> {
+pub fn prepare(root: &Path, settings: &Settings, pictures: &[RgbaImage]) -> Result<PathBuf> {
     let folder = root.join("update-package");
     copy_program(&root.join("vendor"), &folder)?;
     for entry in fs::read_dir(&folder)? {
@@ -41,7 +41,7 @@ pub fn prepare(root: &Path, theme: &Theme, pictures: &[RgbaImage]) -> Result<Pat
     let found = sha256(&fs::read(&program).context("제조사 업데이터가 없습니다.")?);
     ensure!(found == PROGRAM_SHA, "제조사 업데이터 1.31과 다른 파일입니다. vendor 폴더를 확인해 주세요.");
 
-    let image = layout::compose(root, theme, pictures)?;
+    let image = layout::compose(root, settings, pictures)?;
     let screen = folder.join(SCREEN);
     fs::write(&screen, &image).with_context(|| format!("화면 파일을 저장할 수 없습니다: {}", screen.display()))?;
     ensure!(fs::read(&screen)? == image, "저장한 화면 파일을 다시 읽으니 내용이 다릅니다. 디스크를 확인해 주세요.");

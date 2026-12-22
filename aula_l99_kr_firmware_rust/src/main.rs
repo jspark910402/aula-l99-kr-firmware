@@ -11,7 +11,7 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
     cut::Cut,
-    deck::{Deck, Signal}, desktop, glyphs, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, media::{self, Fit, Media, Slot}, modern, panel,
+    deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, media::{self, Fit, Media, Slot}, modern, panel,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
 };
@@ -59,6 +59,11 @@ const THEME_RESET: i32 = 133;
 const PAGE_LIGHT: i32 = 134;
 const PAGE_KEYS: i32 = 135;
 const VIEW: i32 = 140;
+/// 홈 배열: 한 줄의 버튼 수, 아래 막대의 버튼.
+const COLUMN: i32 = 150;
+const BAR_BUTTON: i32 = 155;
+const HIDE: i32 = 160;
+const LAYOUT_RESET: i32 = 161;
 const EFFECT: i32 = 300;
 const BRIGHTNESS: i32 = 320;
 const SPEED: i32 = 330;
@@ -91,6 +96,7 @@ const DROP_HINT: Area = (52, 230, 280, 84);
 const DECK: &[Page] = &[Page::Deck];
 const MEDIA: &[Page] = &[Page::Screen];
 const EDIT: &[Page] = &[Page::Deck, Page::Home];
+const HOME: &[Page] = &[Page::Home];
 const THEME: &[Page] = &[Page::Theme];
 const LIGHT: &[Page] = &[Page::Light];
 const REMAP: &[Page] = &[Page::Keys];
@@ -100,7 +106,7 @@ const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::
 const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator", "music", "live"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 42] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 51] = [
     (PAGE_DECK, ALL, "바로가기", (-94, 20, 84, 42)),
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -128,6 +134,15 @@ const CONTROLS: [(i32, &[Page], &str, Area); 42] = [
     (GLYPH, EDIT, "아이콘 고르기", (416, 324, 106, 36)),
     (IMAGE, EDIT, "내 이미지", (530, 324, 86, 36)),
     (RESET, EDIT, "자동", (624, 324, 64, 36)),
+    (COLUMN, HOME, "2개", (416, 170, 52, 32)),
+    (COLUMN + 1, HOME, "3개", (474, 170, 52, 32)),
+    (COLUMN + 2, HOME, "4개", (532, 170, 52, 32)),
+    (BAR_BUTTON, HOME, BAR[0], (608, 170, 56, 32)),
+    (BAR_BUTTON + 1, HOME, BAR[1], (669, 170, 57, 32)),
+    (BAR_BUTTON + 2, HOME, BAR[2], (731, 170, 56, 32)),
+    (BAR_BUTTON + 3, HOME, BAR[3], (792, 170, 56, 32)),
+    (HIDE, HOME, "홈에서 빼기", (748, 324, 100, 36)),
+    (LAYOUT_RESET, HOME, "기본 배열로", (396, 540, 110, 38)),
     (TEST, DECK, "실행해 보기", (748, 324, 100, 36)),
     (AUTOSTART, DECK, "Windows 시작 시 자동 실행 (트레이에서 시작)", (396, 412, 472, 30)),
     (CONNECT, DECK, "연결 켜기", (396, 540, 104, 38)),
@@ -226,7 +241,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || matches!(id, BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || matches!(id, BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -261,6 +276,8 @@ struct App {
     stored: RefCell<Settings>,
     selected: Cell<usize>,
     menu: Cell<usize>,
+    /// 홈 버튼을 끌고 있다.
+    dragging: Cell<bool>,
     home: RefCell<Option<RgbaImage>>,
     page: Cell<Page>,
     view: Cell<usize>,
@@ -396,7 +413,45 @@ impl App {
 
     fn select_menu(&self, i: usize) {
         self.menu.set(i);
+        self.update_send();
         self.home_changed();
+    }
+
+    /// 배열을 바꾼다. 버튼이 다 들어가지 않으면 그대로 두고 알려 준다.
+    fn arrange(&self, change: impl FnOnce(&mut Home)) {
+        let mut layout = self.model.borrow().layout.clone();
+        change(&mut layout);
+        let most = Home::capacity(layout.columns, layout.bar);
+        if layout.order.len() > most {
+            let bar = if layout.bar.contains(&true) { " 버튼을 먼저 빼거나 아래 막대를 모두 끄세요." } else { " 버튼을 먼저 빼 주세요." };
+            return self.set_status(format!("한 줄에 {}개씩이면 {most}개까지 놓을 수 있습니다.{bar}", layout.columns));
+        }
+        if !layout.order.contains(&self.menu.get()) {
+            self.menu.set(layout.order[0]);
+        }
+        self.model.borrow_mut().layout = layout;
+        self.home_changed();
+        for id in COLUMN..=HIDE {
+            let control = self.control(id);
+            if !control.is_invalid() {
+                unsafe { let _ = InvalidateRect(Some(control), None, false); }
+            }
+        }
+        self.update_send();
+        self.set_status("배열을 다 고른 뒤 키보드에 적용을 누르세요.");
+    }
+
+    /// 빼 둔 버튼의 목록에서 `n`번째 자리.
+    fn hidden_area(n: usize) -> Area {
+        (416 + 87 * (n as i32 % 5), 236 + 30 * (n as i32 / 5), 84, 27)
+    }
+
+    fn hidden_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.page.get() != Page::Home {
+            return None;
+        }
+        let hidden = self.model.borrow().layout.hidden();
+        hidden.iter().enumerate().find(|(n, _)| self.theme.borrow().contains(Self::hidden_area(*n), x, y)).map(|(_, menu)| *menu)
     }
 
     fn set_theme(&self, theme: palette::Theme) {
@@ -425,8 +480,8 @@ impl App {
     }
 
     fn compose_home(&self) -> Result<RgbaImage> {
-        let (theme, home) = { let m = self.model.borrow(); (m.theme, m.home.clone()) };
-        modern::home_screen(&theme, &icons::home_sources(&self.root, &theme, &home)?)
+        let (theme, layout, icons) = { let m = self.model.borrow(); (m.theme, m.layout.clone(), m.home.clone()) };
+        home::screen(&theme, &layout, &icons::home_sources(&self.root, &theme, &icons)?)
     }
 
     fn choose_image(&self) {
@@ -445,12 +500,10 @@ impl App {
     fn choose_glyph(&self) {
         let root = self.root.clone();
         let preview: Box<dyn Fn(&str) -> Result<RgbaImage>> = if self.page.get() == Page::Home {
-            let (i, theme, home) = (self.menu.get(), self.model.borrow().theme, vec![String::new(); modern::MENU.len()]);
+            let (menu, theme) = (self.menu.get(), self.model.borrow().theme);
             Box::new(move |icon| {
-                let mut home = home.clone();
-                home[i] = icon.into();
-                let (x, y, w, h) = modern::menu_rect(i);
-                Ok(image::imageops::crop_imm(&modern::home_screen(&theme, &icons::home_sources(&root, &theme, &home)?)?, x, y, w, h).to_image())
+                let icon = icons::source(&root, &theme, &Row { icon: icon.into(), ..Default::default() })?;
+                home::button(&theme, menu, &icon, (modern::TILE_W, modern::TILE_H))
             })
         } else {
             let (theme, row) = { let m = self.model.borrow(); (m.theme, m.rows[self.selected.get()].clone()) };
@@ -592,7 +645,7 @@ impl App {
         }
         let (root, settings) = (self.root.clone(), self.model.borrow().clone());
         self.begin("업데이터에 넣을 화면 파일을 만드는 중입니다…", move |_| {
-            Event::Prepared(guarded(|| updater::prepare(&root, &settings.theme, &render_all(&root, &settings)?)))
+            Event::Prepared(guarded(|| updater::prepare(&root, &settings, &render_all(&root, &settings)?)))
         });
     }
 
@@ -600,7 +653,7 @@ impl App {
         let (root, settings) = (self.root.clone(), self.model.borrow().clone());
         self.begin("화면을 만들고 키보드를 찾는 중입니다…", move |poster| Event::Applied(guarded(|| {
             let started = Instant::now();
-            let outcome = isp::apply(&root, &settings.theme, &render_all(&root, &settings)?, force, &mut |stage, percent| {
+            let outcome = isp::apply(&root, &settings, &render_all(&root, &settings)?, force, &mut |stage, percent| {
                 poster.send(Event::Progress(stage.into(), percent));
             })?;
             Ok((outcome, started.elapsed()))
@@ -658,6 +711,7 @@ impl App {
             (SEND, self.media.borrow().is_some()),
             (RESTORE, !keep::slots(&self.root).is_empty()),
             (CROP, self.media_path.borrow().is_some()),
+            (HIDE, self.menu.get() != home::SETTINGS),
             (SEND_LIGHT, true),
             (SEND_MAP, true),
             (SEND_POWER, keys.sleep.is_some() && keys.response.is_some()),
@@ -1124,6 +1178,13 @@ impl App {
                 self.set_status("모두 원래대로 돌렸습니다. 키 설정 적용을 눌러야 키보드에 반영됩니다.");
             }
             SEND_MAP => self.send_map(),
+            _ if (COLUMN..COLUMN + 3).contains(&id) => self.arrange(|layout| layout.columns = COLUMNS[(id - COLUMN) as usize]),
+            _ if (BAR_BUTTON..BAR_BUTTON + 4).contains(&id) => self.arrange(|layout| layout.bar[(id - BAR_BUTTON) as usize] ^= true),
+            HIDE => {
+                let menu = self.menu.get();
+                self.arrange(|layout| layout.order.retain(|i| *i != menu || menu == home::SETTINGS));
+            }
+            LAYOUT_RESET => self.arrange(|layout| *layout = Home::default()),
             THEME_RESET => self.set_theme(Default::default()),
             _ if (VIEW..VIEW + VIEWS.len() as i32).contains(&id) => {
                 self.view.set((id - VIEW) as usize);
@@ -1165,7 +1226,9 @@ impl App {
     }
 
     fn menu_area(&self, i: usize) -> Area {
-        let (x, y, w, h) = modern::menu_rect(i);
+        let model = self.model.borrow();
+        let place = model.layout.order.iter().position(|menu| *menu == i).map(|at| model.layout.places()[at]);
+        let (x, y, w, h) = place.unwrap_or_default();
         (SCREEN.0 + x as i32, SCREEN.1 + y as i32, w as i32, h as i32)
     }
 
@@ -1173,7 +1236,7 @@ impl App {
         if self.page.get() != Page::Home {
             return None;
         }
-        (0..modern::MENU.len()).find(|i| self.theme.borrow().contains(self.menu_area(*i), x, y))
+        self.model.borrow().layout.order.iter().copied().find(|i| self.theme.borrow().contains(self.menu_area(*i), x, y))
     }
 
     fn compose_screen(&self) -> Result<RgbaImage> {
@@ -1296,9 +1359,18 @@ impl App {
         let home = self.home.borrow_mut().take().map(Ok).unwrap_or_else(|| self.compose_home());
         let theme = self.theme.borrow();
         theme.text(dc, Font::Title, FG, (396, 22, 472, 36), "홈 메뉴", DT_LEFT);
-        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "키보드 첫 화면의 메뉴 아이콘을 바꿉니다.", DT_LEFT);
-        theme.text(dc, Font::Bold, FG, (416, 118, 432, 26), modern::MENU[self.menu.get()], DT_LEFT);
-        theme.text(dc, Font::Small, MUTED, (416, 154, 432, 60), "왼쪽 화면에서 바꿀 메뉴를 누르세요. 메뉴의 기능과 이름은 그대로이고 그림만 바뀝니다. 키보드 언어가 한국어일 때 보입니다.", DT_WORDBREAK);
+        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "키보드 첫 화면의 버튼을 고르고 배열합니다.", DT_LEFT);
+        theme.text(dc, Font::Bold, FG, (416, 118, 432, 26), MENU[self.menu.get()], DT_LEFT);
+        theme.text(dc, Font::Small, MUTED, (540, 118, 308, 26), "왼쪽 화면에서 끌어서 순서를 바꿉니다", DT_RIGHT);
+        theme.text(dc, Font::Small, MUTED, (416, 148, 170, 20), "한 줄에", DT_LEFT);
+        theme.text(dc, Font::Small, MUTED, (608, 148, 240, 20), "아래 막대", DT_LEFT);
+        let hidden = self.model.borrow().layout.hidden();
+        let note = if hidden.is_empty() { "빼 둔 버튼이 없습니다" } else { "빼 둔 버튼 · 누르면 홈에 넣습니다" };
+        theme.text(dc, Font::Small, MUTED, (416, 212, 432, 20), note, DT_LEFT);
+        for (n, menu) in hidden.iter().enumerate() {
+            let look = Look { text: MENU[*menu].into(), back: PANEL, primary: false, selected: false, check: None, pressed: false, disabled: false, focused: false };
+            theme.button(dc, theme.rect(Self::hidden_area(n)), &look);
+        }
         theme.text(dc, Font::Small, MUTED, (416, 298, 432, 20), &icon_kind(&icon, "아이콘 · 기본"), DT_LEFT);
         theme.text(dc, Font::Small, MUTED, IMAGE_HINT, IMAGE_HINT_TEXT, DT_LEFT);
         match home {
@@ -1446,6 +1518,8 @@ impl App {
                 PAGE_LIGHT => self.page.get() == Page::Light,
                 PAGE_KEYS => self.page.get() == Page::Keys,
                 EFFECT..SEND_LIGHT => self.key_selected(id),
+                _ if (COLUMN..COLUMN + 3).contains(&id) => self.model.borrow().layout.columns == COLUMNS[(id - COLUMN) as usize],
+                _ if (BAR_BUTTON..BAR_BUTTON + 4).contains(&id) => self.model.borrow().layout.bar[(id - BAR_BUTTON) as usize],
                 _ if (VIEW..VIEW + VIEWS.len() as i32).contains(&id) => self.view.get() == (id - VIEW) as usize,
                 TO_BACKGROUND => self.media_slot.get() == Slot::Background,
                 TO_PHOTO => self.media_slot.get() == Slot::Photo,
@@ -1532,21 +1606,39 @@ impl App {
                     self.set_theme(theme);
                     return Some(LRESULT(0));
                 }
+                if let Some(i) = self.hidden_at(x, y) {
+                    self.arrange(|layout| layout.order.push(i));
+                    if self.model.borrow().layout.order.contains(&i) {
+                        self.select_menu(i);
+                    }
+                    return Some(LRESULT(0));
+                }
                 if let Some(i) = self.menu_at(x, y) {
                     self.select_menu(i);
+                    self.dragging.set(true);
+                    unsafe { SetCapture(self.hwnd); }
                     return Some(LRESULT(0));
                 }
                 let slot = self.slot_at(x, y)?;
                 self.select(slot);
                 unsafe { let _ = SetFocus(Some(self.control(NAME))); }
             }
+            WM_MOUSEMOVE if self.dragging.get() => {
+                let menu = self.menu.get();
+                if let Some(over) = self.menu_at(x, y).filter(|over| *over != menu) {
+                    let to = self.model.borrow().layout.order.iter().position(|i| *i == over);
+                    self.arrange(|layout| layout.shift(menu, to.unwrap_or(0)));
+                }
+            }
+            WM_LBUTTONUP if self.dragging.get() => unsafe { let _ = ReleaseCapture(); },
+            WM_CAPTURECHANGED => self.dragging.set(false),
             WM_SETCURSOR => {
                 let mut p = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut p);
                     let _ = ScreenToClient(self.hwnd, &mut p);
                 }
-                if HWND(wparam.0 as _) != self.hwnd || self.slot_at(p.x, p.y).or_else(|| self.menu_at(p.x, p.y)).is_none() {
+                if HWND(wparam.0 as _) != self.hwnd || self.slot_at(p.x, p.y).or_else(|| self.menu_at(p.x, p.y)).or_else(|| self.hidden_at(p.x, p.y)).is_none() {
                     return None;
                 }
                 unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
@@ -1597,7 +1689,7 @@ impl App {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let handled = APP.try_with(|app| app.get().and_then(|app| app.on_message(msg, wparam, lparam))).ok().flatten();
-    if matches!(msg, WM_COMMAND | WM_LBUTTONDOWN | WM_DROPFILES) {
+    if matches!(msg, WM_COMMAND | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_DROPFILES) {
         // 설정은 이 메시지들로만 바뀐다. 잠시 더 고치지 않으면 저장한다.
         unsafe { SetTimer(Some(hwnd), TIMER_SAVE, 500, None) };
     }
@@ -1658,6 +1750,7 @@ fn run() -> Result<()> {
             stored: RefCell::new(settings),
             selected: Cell::new(0),
             menu: Cell::new(0),
+            dragging: Cell::new(false),
             home: RefCell::new(None),
             page: Cell::new(Page::Deck),
             view: Cell::new(0),
@@ -1711,12 +1804,17 @@ fn run() -> Result<()> {
                 let handled = APP.with(|cell| {
                     let app = cell.get().unwrap();
                     let (page, key) = (app.page.get(), VIRTUAL_KEY(msg.wParam.0 as u16));
-                    let (slots, menus) = (SLOTS, modern::MENU.len());
+                    let slots = SLOTS;
+                    let turn = |by: usize| {
+                        let order = app.model.borrow().layout.order.clone();
+                        let at = order.iter().position(|i| *i == app.menu.get()).unwrap_or(0);
+                        app.select_menu(order[(at + by) % order.len()]);
+                    };
                     match key {
                         _ if matches!(page, Page::Screen | Page::Light | Page::Keys) => return false,
                         _ if page == Page::Theme => return false,
-                        VK_NEXT if page == Page::Home => app.select_menu((app.menu.get() + 1) % menus),
-                        VK_PRIOR if page == Page::Home => app.select_menu((app.menu.get() + menus - 1) % menus),
+                        VK_NEXT if page == Page::Home => turn(1),
+                        VK_PRIOR if page == Page::Home => turn(app.model.borrow().layout.order.len() - 1),
                         VK_NEXT => app.select((app.selected.get() + 1) % slots),
                         VK_PRIOR => app.select((app.selected.get() + slots - 1) % slots),
                         _ => return false,

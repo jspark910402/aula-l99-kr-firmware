@@ -46,14 +46,14 @@ pub fn draw_centered(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: 
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0xff_ffff));
             let face = wide("맑은 고딕");
-            for size in [14, 13, 12] {
+            for size in [14, 13, 12, 11] {
                 let font = CreateFontW(-size, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                     CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, PCWSTR(face.as_ptr()));
                 let previous = SelectObject(dc, font.into());
                 let mut extent = SIZE::default();
                 let _ = GetTextExtentPoint32W(dc, &chars, &mut extent);
                 let fits = extent.cx <= w as i32;
-                if fits || size == 12 {
+                if fits || size == 11 {
                     let mut rect = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
                     let align = if fits { DT_CENTER } else { DT_LEFT };
                     ok = DrawTextW(dc, &mut chars, &mut rect,

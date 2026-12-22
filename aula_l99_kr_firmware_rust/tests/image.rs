@@ -1,10 +1,10 @@
 //! 제조사 원본 화면으로 새 디자인이 바꾸는 범위와 결과를 확인한다.
-use l99::{media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, theme::{self, Theme}, updater};
+use l99::{home::{self, Home}, media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, theme::{self, Theme}, updater};
 use std::{fs, path::PathBuf, sync::LazyLock};
 
 /// 늘려서 옮긴 그림 표와 언어마다의 그림 수.
 const TABLE: usize = 0xA4_0000;
-const ICONS: usize = 583;
+const ICONS: usize = 594;
 const PAGES: usize = 0x2_1DD0;
 
 fn root() -> PathBuf {
@@ -22,7 +22,8 @@ fn u32_at(data: &[u8], at: usize) -> usize {
 /// 그림 표를 옮긴 원본. 메뉴를 바꾸기 전과 비교할 때 쓴다.
 fn prepared() -> Vec<u8> {
     let mut image = ORIGINAL.clone();
-    modern::prepare(&mut image).unwrap();
+    modern::prepare(&mut image, &Home::default()).unwrap();
+    modern::widen(&mut image).unwrap();
     image
 }
 
@@ -30,7 +31,8 @@ fn prepared() -> Vec<u8> {
 fn stock_gains_only_a_table_and_two_pages() {
     let image = prepared();
     let rows = [1, 29].map(|page| PAGES + page * 12);
-    for range in [0..0x30, 0x38..rows[0], rows[0] + 12..rows[1], rows[1] + 12..TABLE, 0xA4_4000..image.len()] {
+    // 1~3번(홈과 알람)과 29번(바로가기) 화면의 자리만 바뀐다.
+    for range in [0..0x30, 0x38..rows[0], rows[0] + 36..rows[1], rows[1] + 12..TABLE, 0xA4_4000..0xA7_F800, 0xA8_0000..image.len()] {
         assert!(image[range.clone()] == ORIGINAL[range.clone()], "{range:x?}");
     }
     // 옮긴 표에서 원래 그림의 번호와 내용은 그대로다.
@@ -40,15 +42,74 @@ fn stock_gains_only_a_table_and_two_pages() {
         let (from, to) = (old + bank * 569 * 12, TABLE + bank * ICONS * 12);
         assert!(image[to..to + 569 * 12] == ORIGINAL[from..from + 569 * 12]);
     }
-    // 홈은 원래 요소와 터치 뒤에 하나씩만 늘었다.
-    for (at, extra) in [(0, 19), (6, 19)] {
-        let (list, stock) = (list(&image, rows[0] + at), list(&ORIGINAL, rows[0] + at));
-        assert_eq!(list.len(), stock.len() + extra);
-        assert_eq!(&list[..stock.len()], stock);
+}
+
+/// 배열을 바꿔도 버튼이 하는 일은 원본과 같고, 그림과 누르는 자리가 일치한다.
+#[test]
+fn home_buttons_keep_their_actions_in_any_layout() {
+    let touches = |data: &[u8], page: usize| -> Vec<(u8, Vec<u16>)> {
+        list(data, PAGES + page * 12 + 6).chunks_exact(19).map(|t| (t[1], u16s(&t[3..]))).collect()
+    };
+    let widgets = |data: &[u8], page: usize| -> Vec<Vec<u8>> {
+        let (mut rest, mut out) = (list(data, PAGES + page * 12), vec![]);
+        while !rest.is_empty() {
+            let (one, next) = rest.split_at(5 + (rest[4] & 0x7f) as usize);
+            out.push(one.to_vec());
+            rest = next;
+        }
+        out
+    };
+    let stock = touches(&ORIGINAL, 1);
+    let action = |t: &(u8, Vec<u16>)| (t.0, t.1[4..].to_vec());
+    // `home::MENU` 순서로, 원본에서 옮겨 가는 화면. 애니메이션은 코드 96만 보낸다.
+    let pages = [4, 16, 17, 0xffff, 18, 19, 20, 21, 22, 23, 29];
+    for home in [
+        Home::default(),
+        Home { columns: 4, order: (0..11).rev().collect(), bar: [true, false, true, false] },
+        Home { columns: 2, order: vec![0, 10, 5], bar: [false; 4] },
+        Home { columns: 3, order: (0..11).collect(), bar: [false, false, false, true] },
+    ] {
+        let mut image = ORIGINAL.clone();
+        modern::patch(&mut image, &Theme::default(), &home).unwrap();
+        let places = home.places();
+        let found = touches(&image, 1);
+        let bar = home.bar_places();
+        assert_eq!(found.len(), home.order.len() + bar.len());
+        let at = |t: &(u8, Vec<u16>)| (t.1[0] as u32, t.1[1] as u32, (t.1[2] - t.1[0] + 1) as u32, (t.1[3] - t.1[1] + 1) as u32);
+        for (menu, place) in home.order.iter().zip(&places) {
+            let touch = found.iter().find(|t| at(t) == *place).unwrap();
+            assert_eq!(touch.1[7], pages[*menu]);
+            match menu {
+                3 => assert_eq!(touch.1[4], 96),
+                10 => assert_eq!(action(touch), (0xc0, vec![51, 0xffff, 0xffff, 29])),
+                _ => assert!(stock.iter().any(|s| action(s) == action(touch))),
+            }
+        }
+        for (i, place) in &bar {
+            let touch = found.iter().find(|t| at(t) == *place).unwrap();
+            assert_eq!(touch.1[4], [34, 35, 36, 61728][*i]);
+            assert!(stock.iter().any(|s| action(s) == action(touch)));
+        }
+        for page in [1, 2, 3] {
+            let (now, before) = (widgets(&image, page), widgets(&ORIGINAL, page));
+            let ours = |w: &&Vec<u8>| w[0] == 3 && u16s(&w[5..])[3] >= 583;
+            let shown: Vec<_> = now.iter().filter(ours).map(|w| u16s(&w[5..])[1..4].to_vec()).collect();
+            let wanted: Vec<_> = places.iter().zip(583..).map(|(p, icon)| vec![p.0 as u16, p.1 as u16, icon]).collect();
+            assert_eq!(shown, wanted, "{page}번 화면");
+            // 상단 표시줄과 시계는 순서까지 그대로다. 막대를 다 끄면 홈의 막대 그림만 빠진다.
+            let rest: Vec<_> = now.iter().filter(|w| !ours(w)).collect();
+            let gone = |w: &&Vec<u8>| w[0] == 3 && (u16s(&w[5..])[3] == 0 || page == 1 && bar.is_empty() && u16s(&w[5..])[3] == 560);
+            assert_eq!(rest, before.iter().filter(|w| !gone(w)).collect::<Vec<_>>());
+        }
+        assert_eq!(touches(&image, 2), touches(&ORIGINAL, 2));
+        for (i, (_, _, w, h)) in places.iter().enumerate() {
+            for bank in 0..2 {
+                let (at, len, pw, ph) = picture(&image, TABLE + (bank * ICONS + 583 + i) * 12).unwrap();
+                assert_eq!((pw as u32, ph as u32), (*w, *h));
+                assert!(at >= BASE && at + len <= BASE + home::BUDGET && at % 4 == 0);
+            }
+        }
     }
-    let touch = u16s(&list(&image, rows[0] + 6)[0x10a + 3..]);
-    assert_eq!(touch, [167, 280, 226, 348, 51, 0xffff, 0xffff, 29]);
-    assert_eq!(u16s(&list(&image, rows[0])[0xcc + 5..]), [7, 167, 280, 569, 0xffff, 0, 0]);
 }
 
 fn list(data: &[u8], row: usize) -> &[u8] {
@@ -59,18 +120,19 @@ fn list(data: &[u8], row: usize) -> &[u8] {
 fn modern_image_changes_only_known_ranges() {
     let before = prepared();
     let mut image = ORIGINAL.clone();
-    modern::patch(&mut image, &Theme::default()).unwrap();
+    modern::patch(&mut image, &Theme::default(), &Home::default()).unwrap();
     let mut allowed = vec![(0xA4_4000, 0xAE_0000 - 0xA4_4000)]; // 비어 있던 공간
     for bank in 0..2 {
-        allowed.push((TABLE + (bank * ICONS + 569) * 12, 14 * 12)); // 더한 그림 14개의 설명
-        for icon in [0, 560].into_iter().skip(bank) {
+        allowed.push((TABLE + (bank * ICONS + 569) * 12, 25 * 12)); // 더한 그림의 설명
+        for icon in [560] {
             let row = TABLE + (bank * ICONS + icon) * 12;
             assert_eq!(before[row..row + 12], image[row..row + 12]);
             allowed.push((u32_at(&image, row), u32_at(&image, row + 8) & 0xff_ffff));
         }
     }
-    allowed.push((TABLE + ICONS * 12, 12)); // 한국어 홈 메뉴는 전용 영역으로 옮긴다.
-    allowed.extend(modern::menus().unwrap().iter().map(|(at, _, body)| (*at, body.len())));
+    // 메뉴 자료는 홈 버튼 칸(11개)을 더하기 전의 표에 맞춰져 있어, 표의 뒤쪽은 그만큼 밀린다.
+    let moved = |at: usize| if (TABLE..TABLE + ICONS * 24).contains(&at) { 11 * 12 } else { 0 };
+    allowed.extend(modern::menus().unwrap().iter().map(|(at, _, body)| (*at, body.len() + moved(*at))));
     allowed.sort();
     let mut at = 0;
     for (start, len) in allowed {
@@ -105,7 +167,7 @@ fn records(data: &[u8], at: usize, len: usize, head: usize) -> Vec<(u16, usize, 
 fn modern_menus_keep_behaviour_and_other_pictures() {
     let original = prepared();
     let mut image = ORIGINAL.clone();
-    modern::patch(&mut image, &Theme::default()).unwrap();
+    modern::patch(&mut image, &Theme::default(), &Home::default()).unwrap();
     let (icons, backgrounds) = (TABLE, u32_at(&image, 0x20));
     assert!(image[..PAGES] == original[..PAGES]);
 
@@ -147,7 +209,7 @@ fn modern_menus_keep_behaviour_and_other_pictures() {
     for row in rows {
         let Some((at, len, ..)) = picture(&image, row) else { continue };
         // 534번(영어 일요일)은 새 그림이 우연히 원래 자리에 같은 크기로 들어간다.
-        let in_place = [0, 534, 560].iter().any(|i| row == icons + i * 12 || row == icons + (ICONS + i) * 12);
+        let in_place = [534, 560].iter().any(|i| row == icons + i * 12 || row == icons + (ICONS + i) * 12);
         if image[row..row + 12] == original[row..row + 12] && !in_place && !popup.contains(&row) {
             assert!(image[at..at + len] == original[at..at + len], "{row:#x}");
         }
@@ -172,13 +234,13 @@ fn modern_menus_keep_behaviour_and_other_pictures() {
     assert_eq!(overlaps(&spans), 0);
 
     // 한 번 적용한 화면이나 다른 화면에는 적용하지 않는다.
-    assert!(modern::patch(&mut image, &Theme::default()).is_err());
+    assert!(modern::patch(&mut image, &Theme::default(), &Home::default()).is_err());
 }
 
 #[test]
 fn modern_page_is_well_formed() {
     let mut image = ORIGINAL.clone();
-    modern::patch(&mut image, &Theme::default()).unwrap();
+    modern::patch(&mut image, &Theme::default(), &Home::default()).unwrap();
     let before_tiles = image.clone();
     let tiles: Vec<_> = (0..12).map(|i| {
         let row = Row { name: format!("버튼 {i}"), ..Default::default() };
@@ -186,11 +248,11 @@ fn modern_page_is_well_formed() {
     }).collect();
     let mut pictures = tiles.clone();
     let choice = |i| if i % 3 == 0 { Source::Image(l99::glyphs::draw(0xE774, [85, 221, 136], 44).unwrap()) } else { Source::Empty };
-    let home = modern::home(&Theme::default(), &(0..11).map(choice).collect::<Vec<_>>()).unwrap();
+    let home = home::buttons(&Theme::default(), &Home::default(), &(0..11).map(choice).collect::<Vec<_>>()).unwrap();
     pictures.extend(home.clone());
-    modern::install(&mut image[BASE..BASE + CAPACITY], &pictures).unwrap();
-    // 홈 화면이 가리키는 그림이 고른 그림이고, 모두 그림 자리 안에 있다. 영어 메뉴는 그대로다.
-    for (row, im) in [(ICONS, &home[0]), (569, &home[1]), (ICONS + 569, &home[1])] {
+    modern::install(&mut image[BASE..BASE + CAPACITY], &Home::default(), &pictures).unwrap();
+    // 홈 화면이 가리키는 그림이 고른 그림이고, 모두 그림 자리 안에 있다.
+    for (row, im) in home.iter().enumerate().flat_map(|(i, im)| [(583 + i, im), (ICONS + 583 + i, im)]) {
         let (at, len, w, h) = picture(&image, TABLE + row * 12).unwrap();
         assert_eq!((w as u32, h as u32), im.dimensions());
         assert!(at >= BASE && at + len <= BASE + CAPACITY && at % 4 == 0);
@@ -268,7 +330,7 @@ fn firmware_package_is_complete_and_remembered() {
     settings.home[10] = l99::glyphs::id(0xE99A, None);
     settings.theme = Theme { accent: theme::ACCENTS[5], card: theme::CARDS[2], background: theme::BACKGROUNDS[2] };
     let tiles = icons::pictures(temp, &settings).unwrap();
-    let exe = updater::prepare(temp, &settings.theme, &tiles).unwrap();
+    let exe = updater::prepare(temp, &settings, &tiles).unwrap();
     assert!(exe.exists() && temp.join("update-package/platforms/qwindows.dll").exists());
     let image = fs::read(temp.join("update-package/UartTFT-II_Flash.bin")).unwrap();
     assert_eq!(image.len(), ORIGINAL.len());
@@ -277,7 +339,7 @@ fn firmware_package_is_complete_and_remembered() {
     }
     // 실행 펌웨어가 섞인 폴더는 거부한다.
     fs::write(temp.join("update-package/hfd_code_v2.3.bin"), b"x").unwrap();
-    assert!(updater::prepare(temp, &settings.theme, &tiles).is_err());
+    assert!(updater::prepare(temp, &settings, &tiles).is_err());
 }
 
 /// 제조사 애니메이션을 풀어 다시 만들면 바이트까지 같아야 한다.
@@ -307,12 +369,12 @@ fn vendor_animation_and_image_round_trip() {
 #[test]
 fn themes_only_change_colors() {
     let mut plain = ORIGINAL.clone();
-    modern::patch(&mut plain, &Theme::default()).unwrap();
+    modern::patch(&mut plain, &Theme::default(), &Home::default()).unwrap();
     let table = TABLE;
     for (accent, card, background) in [(5, 2, 0), (0, 0, 2), (8, 6, 6)] {
         let chosen = Theme { accent: theme::ACCENTS[accent], card: theme::CARDS[card], background: theme::BACKGROUNDS[background] };
         let mut image = ORIGINAL.clone();
-        modern::patch(&mut image, &chosen).unwrap();
+        modern::patch(&mut image, &chosen, &Home::default()).unwrap();
         assert!(image[BASE + CAPACITY..] == plain[BASE + CAPACITY..]);
         // 바로가기 배경(570)은 새로 압축하므로 길이가 달라질 수 있다.
         for row in (0..ICONS * 2).filter(|r| r % ICONS != 570) {

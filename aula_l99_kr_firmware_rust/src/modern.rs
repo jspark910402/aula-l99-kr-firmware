@@ -2,7 +2,7 @@
 //!
 //! 제조사 화면에 쓰인 요소(ARGB4444·LT 압축 그림, 그림 위젯, 터치 버튼)만 쓰고, 제조사
 //! 원본에서 비어 있는 공간에 새 화면을 더한다. 주소와 원래 값이 예상과 다르면 중단한다.
-use crate::{icons::Source, launch::Target, layout::{BASE, CAPACITY, u16_at, u32_at}, pixels::{self, over}, settings::Row, text, theme::{Theme, rgb565}};
+use crate::{home::{self, BAR_AT, Home}, icons::Source, launch::Target, layout::{BASE, CAPACITY, u16_at, u32_at}, pixels::{self, over}, settings::Row, text, theme::{Theme, rgb565}};
 use anyhow::{Context, Result, ensure};
 use image::{Rgba, RgbaImage};
 use std::io::{Cursor, Read};
@@ -11,9 +11,11 @@ pub const SLOTS: usize = 12;
 pub const TILE_W: u32 = 92;
 pub const TILE_H: u32 = 90;
 
-/// 원본의 그림 569개 뒤에 홈의 바로가기, 바로가기 배경, 버튼 12개를 더한다.
+/// 원본의 그림 569개 뒤에 빈칸 하나, 바로가기 배경, 버튼 12개, 홈 버튼을 더한다.
 const STOCK_ICONS: usize = 569;
-const ICONS: usize = STOCK_ICONS + 14;
+/// `tools`가 만든 하위 메뉴 자료는 홈 버튼을 더하기 전의 그림 표에 맞춰져 있다.
+const MENU_ICONS: usize = STOCK_ICONS + 14;
+pub const ICONS: usize = MENU_ICONS + home::MENU.len();
 /// 원본에서 0으로 비어 있는 공간의 쓰임: 늘린 그림 표, 새 페이지 구성, 압축한 바로가기 배경, 하위 메뉴 그림.
 const TABLE_AT: usize = 0xA4_0000;
 const RECORDS_AT: usize = 0xA4_3800;
@@ -22,20 +24,13 @@ const PANEL_END: usize = 0xA4_A000;
 /// 배경색을 골랐을 때 쓰는 단색 배경과 그것을 깔 화면. 홈(1~3번)은 사용자 배경 그림을 그대로 둔다.
 const PLAIN_AT: usize = 0xA7_F000;
 pub const PLAIN_PAGES: [usize; 9] = [4, 8, 9, 10, 11, 14, 18, 21, 22];
-/// 전용 영역: 홈 메뉴 그림, 버튼 12개, 홈의 바로가기 그림. 이름과 아이콘을 바꾸면 여기만 달라진다.
+/// 알람 화면 두 개의 구성.
+const ALARM_AT: usize = PLAIN_AT + 0x800;
+/// 전용 영역: 홈 버튼, 바로가기 버튼 12개. 이름과 아이콘을 바꾸면 여기만 달라진다.
 const HOME_AT: usize = BASE;
-const HOME_SIZE: (u32, u32) = (283, 271);
-const TILES_AT: usize = 0xAA_6000;
+const TILES_AT: usize = HOME_AT + home::BUDGET;
 const TILE_SIZE: usize = (TILE_W * TILE_H * 2) as usize;
-const ENTRY_AT: usize = TILES_AT + SLOTS * TILE_SIZE;
-const ENTRY_SIZE: (u32, u32) = (60, 69);
-const ENTRY_ICON: usize = STOCK_ICONS;
 const FREE_END: usize = 0xAE_0000;
-
-/// 홈 화면에서 그림을 바꿀 수 있는 메뉴. 앞의 10개는 그림 한 장, 마지막은 따로 있는 바로가기이다.
-pub const MENU: [&str; 11] = ["설정", "화면", "조명", "애니메이션", "음악", "실시간", "사진", "숫자패드", "계산기", "터치패드", "바로가기"];
-const HOME_POSITION: (u32, u32) = (19, 80);
-const ENTRY_POSITION: (u32, u32) = (167, 280);
 
 const PANEL_ICON: usize = STOCK_ICONS + 1;
 /// 버튼 순서(0~9, `/`, `.`)대로 이어진 그림 번호의 처음.
@@ -48,51 +43,13 @@ const PLUS: u16 = 55;
 /// 원본의 페이지 표와, 여기서 쓰는 화면. 29번은 원본에서 비어 있다.
 const PAGES: usize = 0x2_1DD0;
 const HOME_PAGE: usize = 1;
+/// 홈과 같은 메뉴를 보여 주는 알람 화면.
+const ALARM_PAGES: [usize; 2] = [2, 3];
 const NUMPAD_PAGE: usize = 21;
 const DECK_PAGE: usize = 29;
 
 pub fn slot_position(slot: usize) -> (u32, u32) {
     (12 + 102 * (slot as u32 % 3), 80 + 99 * (slot as u32 / 3))
-}
-
-/// 홈 화면에서 메뉴 하나의 자리(x, y, 너비, 높이).
-pub fn menu_rect(i: usize) -> (u32, u32, u32, u32) {
-    let i = i as u32;
-    (HOME_POSITION.0 + 74 * (i % 4), HOME_POSITION.1 + 100 * (i / 4), ENTRY_SIZE.0, ENTRY_SIZE.1)
-}
-
-/// 고른 아이콘을 넣은 홈 메뉴 그림과 바로가기 그림. `Empty`는 기본 그림을 그대로 둔다.
-pub fn home(theme: &Theme, icons: &[Source]) -> Result<[RgbaImage; 2]> {
-    ensure!(icons.len() == MENU.len(), "홈 메뉴 아이콘 11개가 필요합니다.");
-    let (mut menu, mut entry) = (theme.image("home_ko")?, theme.image("entry")?);
-    let [r, g, b] = theme.card;
-    for (i, icon) in icons.iter().enumerate() {
-        let Source::Image(picture) = icon else { continue };
-        let (im, x, y) = if i + 1 == MENU.len() { (&mut entry, 0, 0) } else { (&mut menu, 74 * (i as u32 % 4), 100 * (i as u32 / 4)) };
-        // 카드 안쪽에서 글자 위의 그림 자리만 비운다.
-        let dark = crate::icons::is_dark(picture);
-        for (px, py) in (8..52).flat_map(|px| (6..46).map(move |py| (px, py))) {
-            im.put_pixel(x + px, y + py, Rgba([r, g, b, 221]));
-        }
-        if dark {
-            let mut plate = RgbaImage::from_pixel(38, 38, Rgba([r, g, b, 255]));
-            text::fill_rounded(&mut plate, (0, 0, 38, 38), 8.0, [221, 221, 238]);
-            over(im, &plate, x + 11, y + 7);
-        }
-        let picture = crate::icons::fit(picture, if dark { 32 } else { 36 });
-        over(im, &picture, x + 30 - picture.width() / 2, y + 26 - picture.height() / 2);
-    }
-    Ok([menu, entry])
-}
-
-/// 편집기 미리보기용 키보드 홈 화면.
-pub fn home_screen(theme: &Theme, icons: &[Source]) -> Result<RgbaImage> {
-    let mut im = RgbaImage::from_pixel(320, 480, Rgba([0, 0, 0, 255]));
-    let [menu, entry] = home(theme, icons)?;
-    over(&mut im, &menu, HOME_POSITION.0, HOME_POSITION.1);
-    over(&mut im, &entry, ENTRY_POSITION.0, ENTRY_POSITION.1);
-    over(&mut im, &theme.image("volume")?, 16, 383);
-    Ok(im)
 }
 
 /// 제조사 배경과 같은 LT 압축: 256색 표와 (반복 횟수-1, 색 번호) 쌍.
@@ -180,11 +137,15 @@ pub fn menus() -> Result<Vec<(usize, u32, Vec<u8>)>> {
     Ok(out)
 }
 
-/// 전용 영역에 그림을 넣는다. 순서는 버튼 12개, 홈 메뉴, 홈의 바로가기.
-pub fn install(region: &mut [u8], pictures: &[RgbaImage]) -> Result<()> {
-    let places: Vec<_> = (0..SLOTS).map(|i| (TILES_AT + i * TILE_SIZE, (TILE_W, TILE_H)))
-        .chain([(HOME_AT, HOME_SIZE), (ENTRY_AT, ENTRY_SIZE)]).collect();
-    ensure!(pictures.len() == places.len(), "버튼 12개와 홈 메뉴 그림 2개가 필요합니다.");
+/// 홈 버튼 그림의 주소와 크기.
+fn home_pictures(home: &Home) -> Vec<(usize, (u32, u32))> {
+    home.places().iter().enumerate().map(|(i, (_, _, w, h))| (HOME_AT + i * (w * h * 2).next_multiple_of(4) as usize, (*w, *h))).collect()
+}
+
+/// 전용 영역에 그림을 넣는다. 순서는 바로가기 버튼 12개, 홈 버튼.
+pub fn install(region: &mut [u8], home: &Home, pictures: &[RgbaImage]) -> Result<()> {
+    let places: Vec<_> = (0..SLOTS).map(|i| (TILES_AT + i * TILE_SIZE, (TILE_W, TILE_H))).chain(home_pictures(home)).collect();
+    ensure!(pictures.len() == places.len(), "버튼 그림의 수가 배열과 다릅니다.");
     for (im, (at, size)) in pictures.iter().zip(places) {
         ensure!(im.dimensions() == size, "그림 크기가 자리와 다릅니다.");
         let (at, data) = (at - BASE, encode(im));
@@ -231,8 +192,67 @@ fn elements(mut list: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(out)
 }
 
-/// 원본에 홈의 바로가기 버튼과 바로가기 화면을 더한다. 원래 있던 요소와 터치는 그대로다.
-pub fn prepare(data: &mut [u8]) -> Result<()> {
+/// 원본 홈의 터치 영역에서 버튼을 찾는 값: 옮겨 갈 화면, 없으면 보내는 코드. `home::MENU` 순서.
+const MENU_TOUCH: [(u16, u16); 10] = [(32, 4), (32, 16), (32, 17), (96, 0xffff), (32, 18), (32, 19), (32, 20), (32, 21), (32, 22), (32, 23)];
+/// 작게, 음소거, 크게, 알람.
+const BAR_TOUCH: [(u16, u16); 4] = [(34, 0xffff), (35, 0xffff), (36, 0xffff), (61728, 2)];
+const BAR_ICON: u16 = 560;
+
+/// 배열대로 버튼을 놓은 홈의 표시 요소와 터치 영역. 누르면 하는 일은 원본 그대로다.
+fn arrange(data: &[u8], home: &Home) -> Result<[Vec<u8>; 2]> {
+    let [display, touch] = page(data, HOME_PAGE)?;
+    let mut shown = with_menu(&display, home)?;
+    if !home.bar.contains(&true) {
+        let bar = picture_widget(BAR_AT.0 as u16, BAR_AT.1 as u16, BAR_ICON);
+        let kept: Vec<u8> = elements(&shown)?.into_iter().filter(|e| *e != bar).flatten().copied().collect();
+        ensure!(kept.len() + bar.len() == shown.len(), MISMATCH);
+        shown = kept;
+    }
+    let find = |(code, page): (u16, u16)| touch.chunks_exact(19).find(|t| u16_at(t, 11).ok() == Some(code) && u16_at(t, 17).ok() == Some(page));
+    let mut out = vec![];
+    let mut put = |wanted, (x, y, w, h): home::Place| -> Result<()> {
+        let mut one = find(wanted).context(MISMATCH)?.to_vec();
+        one.splice(3..11, words(&[x, y, x + w - 1, y + h - 1].map(|v| v as u16)));
+        out.extend(one);
+        Ok(())
+    };
+    for (menu, place) in home.order.iter().zip(home.places()) {
+        if let Some(wanted) = MENU_TOUCH.get(*menu) {
+            put(*wanted, place)?;
+        }
+    }
+    for (i, place) in home.bar_places() {
+        put(BAR_TOUCH[i], place)?;
+    }
+    // 바로가기: 누르면 숫자패드 -를 보내고 바로가기 화면으로 간다.
+    for (menu, (x, y, w, h)) in home.order.iter().zip(home.places()) {
+        if *menu == MENU_TOUCH.len() {
+            out.extend(touch_button(x as u16, y as u16, w as u16, h as u16, MINUS, DECK_PAGE as u16));
+        }
+    }
+    Ok([shown, out])
+}
+
+/// 메뉴 전체가 한 장이던 그림 자리에 버튼을 하나씩 놓는다.
+fn with_menu(display: &[u8], home: &Home) -> Result<Vec<u8>> {
+    let whole = picture_widget(19, 80, 0);
+    let (mut out, mut found) = (vec![], false);
+    for element in elements(display)? {
+        if element != whole {
+            out.extend(element);
+            continue;
+        }
+        found = true;
+        for (i, (x, y, ..)) in home.places().iter().enumerate() {
+            out.extend(picture_widget(*x as u16, *y as u16, (MENU_ICONS + i) as u16));
+        }
+    }
+    ensure!(found, MISMATCH);
+    Ok(out)
+}
+
+/// 원본의 홈을 고른 배열로 바꾸고 바로가기 화면을 더한다.
+pub fn prepare(data: &mut [u8], home: &Home) -> Result<()> {
     let table = u32_at(data, 0x30)?;
     ensure!(u32_at(data, 0x34)? == STOCK_ICONS, MISMATCH);
     ensure!(data.get(TABLE_AT..FREE_END).is_some_and(|free| free.iter().all(|b| *b == 0)), MISMATCH);
@@ -240,16 +260,13 @@ pub fn prepare(data: &mut [u8]) -> Result<()> {
 
     for bank in 0..2 {
         let old = table + bank * STOCK_ICONS * 12;
-        data.copy_within(old..old + STOCK_ICONS * 12, TABLE_AT + bank * ICONS * 12);
+        data.copy_within(old..old + STOCK_ICONS * 12, TABLE_AT + bank * MENU_ICONS * 12);
     }
     data[0x30..0x34].copy_from_slice(&(TABLE_AT as u32).to_le_bytes());
-    data[0x34..0x38].copy_from_slice(&(ICONS as u32).to_le_bytes());
+    data[0x34..0x38].copy_from_slice(&(MENU_ICONS as u32).to_le_bytes());
 
-    // 홈: 누르면 숫자패드 -를 보내고 바로가기 화면으로 간다.
-    let [mut home, mut home_touch] = page(data, HOME_PAGE)?;
-    let ((x, y), (w, h)) = (ENTRY_POSITION, ENTRY_SIZE);
-    home.extend(picture_widget(x as u16, y as u16, ENTRY_ICON as u16));
-    home_touch.extend(touch_button(x as u16, y as u16, w as u16, h as u16, MINUS, DECK_PAGE as u16));
+    let [display, touch] = arrange(data, home)?;
+    let alarms = ALARM_PAGES.map(|alarm| page(data, alarm).and_then(|[display, _]| with_menu(&display, home)));
 
     // 바로가기: 배경, 숫자 키패드 화면과 같은 상단 표시줄, 카드 12개. 뒤로 가면 숫자패드 +를 보낸다.
     let [numpad, _] = page(data, NUMPAD_PAGE)?;
@@ -263,34 +280,49 @@ pub fn prepare(data: &mut [u8]) -> Result<()> {
         deck_touch.extend(touch_button(x as u16, y as u16, TILE_W as u16, TILE_H as u16, *code, 0xffff));
     }
 
-    let mut at = RECORDS_AT;
-    for (row, list) in [(HOME_PAGE * 12, home), (HOME_PAGE * 12 + 6, home_touch), (DECK_PAGE * 12, deck), (DECK_PAGE * 12 + 6, deck_touch)] {
-        let row = PAGES + row;
-        ensure!(at + list.len() <= PANEL_AT, MISMATCH);
-        data[at..at + list.len()].copy_from_slice(&list);
-        data[row..row + 4].copy_from_slice(&(at as u32).to_le_bytes());
-        data[row + 4..row + 6].copy_from_slice(&(list.len() as u16).to_le_bytes());
-        at = (at + list.len()).next_multiple_of(4);
-    }
+    let mut place = |mut at: usize, end: usize, lists: &[(usize, Vec<u8>)]| -> Result<()> {
+        for (row, list) in lists {
+            let row = PAGES + row;
+            ensure!(at + list.len() <= end, MISMATCH);
+            data[at..at + list.len()].copy_from_slice(list);
+            data[row..row + 4].copy_from_slice(&(at as u32).to_le_bytes());
+            data[row + 4..row + 6].copy_from_slice(&(list.len() as u16).to_le_bytes());
+            at = (at + list.len()).next_multiple_of(4);
+        }
+        Ok(())
+    };
+    place(RECORDS_AT, PANEL_AT, &[(HOME_PAGE * 12, display), (HOME_PAGE * 12 + 6, touch), (DECK_PAGE * 12, deck), (DECK_PAGE * 12 + 6, deck_touch)])?;
+    let [set, run] = alarms;
+    place(ALARM_AT, BASE, &[(ALARM_PAGES[0] * 12, set?), (ALARM_PAGES[1] * 12, run?)])
+}
+
+/// 그림 표에 홈 버튼의 칸을 더한다. 언어마다의 표가 이어져 있어 뒤쪽을 민다.
+pub fn widen(data: &mut [u8]) -> Result<()> {
+    ensure!(u32_at(data, 0x34)? == MENU_ICONS, MISMATCH);
+    let second = TABLE_AT + MENU_ICONS * 12;
+    data.copy_within(second..second + MENU_ICONS * 12, TABLE_AT + ICONS * 12);
+    data[second..TABLE_AT + ICONS * 12].fill(0);
+    data[0x34..0x38].copy_from_slice(&(ICONS as u32).to_le_bytes());
     Ok(())
 }
 
 /// 제조사 원본을 새 디자인의 화면으로 바꾼다. 사용자 그림은 `install`이 넣는다.
-pub fn patch(data: &mut [u8], theme: &Theme) -> Result<()> {
-    prepare(data)?;
+pub fn patch(data: &mut [u8], theme: &Theme, home: &Home) -> Result<()> {
+    prepare(data, home)?;
     let table = TABLE_AT;
     for (at, before, body) in menus()? {
         let place = data.get_mut(at..at + body.len()).context(MISMATCH)?;
         ensure!(crc32fast::hash(place) == before, MISMATCH);
         place.copy_from_slice(&body);
     }
+    widen(data)?;
     theme.paint(data)?;
     // 배경 그림이 없는 메뉴 화면은 검은색이거나 사용자 배경이 비친다. 배경색을 고르면 단색을 깐다.
     if theme.background != Theme::default().background {
         let [r, g, b] = theme.background;
         let plain = pack(&RgbaImage::from_pixel(320, 480, Rgba([r, g, b, 255])))?;
         let place = data.get_mut(PLAIN_AT..PLAIN_AT + plain.len()).context(MISMATCH)?;
-        ensure!(PLAIN_AT + plain.len() <= BASE && place.iter().all(|b| *b == 0), MISMATCH);
+        ensure!(PLAIN_AT + plain.len() <= ALARM_AT && place.iter().all(|b| *b == 0), MISMATCH);
         place.copy_from_slice(&plain);
         let backgrounds = u32_at(data, 0x20)?;
         for page in PLAIN_PAGES {
@@ -301,11 +333,8 @@ pub fn patch(data: &mut [u8], theme: &Theme) -> Result<()> {
         }
     }
 
-    // 영어 홈 메뉴와 볼륨: 같은 크기의 그림을 제자리에서 교체한다.
-    let art = [
-        (0, 0, theme.image("home_en")?),
-        (0, 560, theme.image("volume")?), (1, 560, theme.image("volume")?),
-    ];
+    // 아래 막대: 같은 크기의 그림을 제자리에서 교체한다.
+    let art = [(0, BAR_ICON as usize, home::bar(theme, home)?), (1, BAR_ICON as usize, home::bar(theme, home)?)];
     for (bank, index, im) in &art {
         let row = table + (bank * ICONS + index) * 12;
         let at = u32_at(data, row)?;
@@ -318,7 +347,7 @@ pub fn patch(data: &mut [u8], theme: &Theme) -> Result<()> {
         );
         data.get_mut(at..at + size).context(MISMATCH)?.copy_from_slice(&encode(im));
     }
-    // 바로가기 배경, 그리고 전용 영역에 놓일 그림들의 주소. 영어 화면의 홈 메뉴는 고정이다.
+    // 바로가기 배경, 그리고 전용 영역에 놓일 그림들의 주소. 두 언어가 같은 그림을 쓴다.
     let background = pack(&theme.image("panel")?)?;
     ensure!(PANEL_AT + background.len() <= PANEL_END, MISMATCH);
     data[PANEL_AT..PANEL_AT + background.len()].copy_from_slice(&background);
@@ -332,8 +361,9 @@ pub fn patch(data: &mut [u8], theme: &Theme) -> Result<()> {
     };
     let raw = |(w, h): (u32, u32)| (w * h * 2) | 2 << 24;
     describe(0..2, PANEL_ICON, PANEL_AT, (320, 480), background.len() as u32 | 3 << 24);
-    describe(1..2, 0, HOME_AT, HOME_SIZE, raw(HOME_SIZE));
-    describe(0..2, ENTRY_ICON, ENTRY_AT, ENTRY_SIZE, raw(ENTRY_SIZE));
+    for (i, (at, size)) in home_pictures(home).into_iter().enumerate() {
+        describe(0..2, MENU_ICONS + i, at, size, raw(size));
+    }
     for i in 0..SLOTS {
         describe(0..2, TILE_ICON + i, TILES_AT + i * TILE_SIZE, (TILE_W, TILE_H), raw((TILE_W, TILE_H)));
     }
@@ -342,7 +372,7 @@ pub fn patch(data: &mut [u8], theme: &Theme) -> Result<()> {
 }
 
 const _: () = {
-    assert!(HOME_AT + (HOME_SIZE.0 * HOME_SIZE.1 * 2) as usize <= TILES_AT);
-    assert!(ENTRY_AT + (ENTRY_SIZE.0 * ENTRY_SIZE.1 * 2) as usize <= FREE_END);
+    assert!(TILES_AT + SLOTS * TILE_SIZE <= FREE_END);
+    assert!(TABLE_AT + 2 * ICONS * 12 <= RECORDS_AT);
     assert!(FREE_END == BASE + CAPACITY);
 };

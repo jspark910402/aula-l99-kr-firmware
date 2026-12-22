@@ -1,5 +1,5 @@
 //! 제조사 원본 화면과 저장 공간의 자리.
-use crate::{modern, theme::Theme};
+use crate::{modern, settings::Settings};
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
 use sha2::{Digest, Sha256};
@@ -47,10 +47,10 @@ pub fn read_stock(root: &Path) -> Result<Vec<u8>> {
 }
 
 /// 원본에 새 화면과 사용자 그림을 넣은, 키보드에 들어갈 화면 전체.
-pub fn compose(root: &Path, theme: &Theme, pictures: &[RgbaImage]) -> Result<Vec<u8>> {
+pub fn compose(root: &Path, settings: &Settings, pictures: &[RgbaImage]) -> Result<Vec<u8>> {
     let mut data = read_stock(root)?;
-    modern::patch(&mut data, theme)?;
-    modern::install(&mut data[BASE..BASE + CAPACITY], pictures)?;
+    modern::patch(&mut data, &settings.theme, &settings.layout)?;
+    modern::install(&mut data[BASE..BASE + CAPACITY], &settings.layout, pictures)?;
     Ok(data)
 }
 

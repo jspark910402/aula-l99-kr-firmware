@@ -3,6 +3,7 @@ pub mod cut;
 pub mod deck;
 pub mod desktop;
 pub mod glyphs;
+pub mod home;
 pub mod icons;
 pub mod isp;
 pub mod keep;

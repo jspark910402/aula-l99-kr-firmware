@@ -1,5 +1,5 @@
 //! 프로그램 폴더의 `data`에 저장하는 설정과 사용자 아이콘.
-use crate::{glyphs, keymap::Map, modern::MENU, theme::{Color, Theme}};
+use crate::{glyphs, keymap::Map, home::{Home, MENU}, theme::{Color, Theme}};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{ErrorKind, Write}, path::{Path, PathBuf}, time::SystemTime};
@@ -46,6 +46,9 @@ pub struct Settings {
     /// 키보드 홈 메뉴의 아이콘. 빈 값은 기본 그림.
     #[serde(default)]
     pub home: Vec<String>,
+    /// 홈 버튼의 배열.
+    #[serde(default)]
+    pub layout: Home,
     #[serde(default)]
     pub theme: Theme,
     #[serde(default)]
@@ -58,7 +61,7 @@ const VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], theme: Theme::default(), keys: Keys::default(), keymap: Map::new() }
+        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), keys: Keys::default(), keymap: Map::new() }
     }
 }
 
@@ -84,6 +87,7 @@ impl Settings {
         // 버튼이나 메뉴가 늘어난 새 버전에서도 예전 설정을 쓴다.
         settings.rows.resize_with(SLOTS, Row::default);
         settings.home.resize_with(MENU.len(), String::new);
+        settings.layout.repair();
         if settings.version < 2 {
             // 전에는 고르기 창의 첫 색이 노란색이었다. 색을 따로 고르지 않은 아이콘이므로 테마를 따라가게 한다.
             for icon in settings.rows.iter_mut().map(|row| &mut row.icon).chain(&mut settings.home) {

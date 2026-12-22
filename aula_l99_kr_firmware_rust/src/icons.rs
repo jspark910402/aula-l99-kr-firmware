@@ -1,5 +1,5 @@
 //! 버튼과 홈 메뉴에 들어갈 그림을 고른다.
-use crate::{glyphs, launch::Target, modern, pixels, settings::{KEYS, Row, Settings}, text::dib_header, theme::Theme, wide};
+use crate::{glyphs, home, launch::Target, modern, pixels, settings::{KEYS, Row, Settings}, text::dib_header, theme::Theme, wide};
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
 use std::path::Path;
@@ -115,18 +115,18 @@ pub fn render(root: &Path, theme: &Theme, row: &Row) -> Result<RgbaImage> {
 }
 
 /// 고른 홈 메뉴 아이콘. 고르지 않은 자리는 `Empty`.
-pub fn home_sources(root: &Path, theme: &Theme, home: &[String]) -> Result<Vec<Source>> {
-    home.iter().zip(modern::MENU)
+pub fn home_sources(root: &Path, theme: &Theme, icons: &[String]) -> Result<Vec<Source>> {
+    icons.iter().zip(home::MENU)
         .map(|(icon, name)| source(root, theme, &Row { icon: icon.clone(), ..Default::default() }).with_context(|| format!("홈 메뉴 {name}")))
         .collect()
 }
 
-/// 키보드에 넣을 그림 전부: 버튼 12개, 홈 메뉴, 홈의 바로가기.
+/// 키보드에 넣을 그림 전부: 바로가기 버튼 12개, 홈 버튼.
 pub fn pictures(root: &Path, settings: &Settings) -> Result<Vec<RgbaImage>> {
     let mut pictures = vec![];
     for (row, key) in settings.rows.iter().zip(KEYS) {
         pictures.push(render(root, &settings.theme, row).with_context(|| format!("숫자패드 {key} 버튼"))?);
     }
-    pictures.extend(modern::home(&settings.theme, &home_sources(root, &settings.theme, &settings.home)?)?);
+    pictures.extend(home::buttons(&settings.theme, &settings.layout, &home_sources(root, &settings.theme, &settings.home)?)?);
     Ok(pictures)
 }

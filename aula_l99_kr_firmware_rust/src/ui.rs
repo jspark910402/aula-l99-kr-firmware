@@ -2,11 +2,11 @@
 use anyhow::{Context, Result};
 use image::{Rgba, RgbaImage};
 use l99::{text::{dib_header, fill_rounded}, wide};
-use std::path::{Path, PathBuf};
+use std::{cell::Cell, path::{Path, PathBuf}};
 use windows::Win32::{
     Foundation::*, Graphics::{Dwm::*, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::{Dialogs::*, *}, HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow}, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::{Dialogs::*, *}, HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow}, Input::KeyboardAndMouse::EnableWindow, Shell::*, WindowsAndMessaging::*},
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -387,6 +387,62 @@ pub fn fit_window(hwnd: HWND, style: WINDOW_STYLE, client: (i32, i32)) -> Result
         let x = work.left + (work.right - work.left - w).max(0) / 2;
         let y = work.top + (work.bottom - work.top - h).max(0) / 2;
         SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER)?;
+    }
+    Ok(())
+}
+
+/// 편집기 창을 막고, `done`이 참이 될 때까지 작은 창을 띄운다. 창이 보이기 전에 `ready`가 배율에 맞는 테마를 받는다.
+///
+/// # Safety
+/// `data`는 `wndproc`이 `GWLP_USERDATA`에서 읽는 값의 포인터이고, 이 함수가 끝날 때까지 살아 있어야 한다.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn modal(owner: HWND, class: PCWSTR, title: PCWSTR, client: (i32, i32), wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    data: isize, done: &Cell<bool>, ready: impl FnOnce(Theme)) -> Result<()> {
+    unsafe {
+        let module: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: module,
+            hIcon: LoadIconW(Some(module), PCWSTR(1 as _))?,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&class); // 두 번째부터는 이미 등록되어 있다.
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class.lpszClassName, title, style,
+            CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, Some(owner), None, Some(module), None)?;
+        dark_title(hwnd);
+        // 편집기와 같은 모니터의 배율로 맞춘 다음 편집기 가운데에 놓는다.
+        if let Err(e) = fit_window(hwnd, style, client) {
+            let _ = DestroyWindow(hwnd);
+            return Err(e);
+        }
+        let (mut outer, mut own) = (RECT::default(), RECT::default());
+        if GetWindowRect(owner, &mut outer).is_ok() && GetWindowRect(hwnd, &mut own).is_ok() {
+            let x = (outer.left + outer.right - own.right + own.left) / 2;
+            let y = (outer.top + outer.bottom - own.bottom + own.top) / 2;
+            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        ready(Theme::new(fit_client(hwnd, style, client)));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, data);
+        let _ = EnableWindow(owner, false);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg = MSG::default();
+        while !done.get() {
+            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                PostQuitMessage(msg.wParam.0 as i32); // 바깥 반복문도 끝나게 한다.
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // 창을 없애기 전에 편집기를 풀어야 다른 프로그램으로 초점이 넘어가지 않는다.
+        let _ = EnableWindow(owner, true);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
     }
     Ok(())
 }

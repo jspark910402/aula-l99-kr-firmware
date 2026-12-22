@@ -5,10 +5,10 @@ use image::{Rgba, RgbaImage};
 use l99::{glyphs::{self, COLORS, COLUMNS, GLYPHS}, pixels, text::fill_rounded};
 use std::cell::{Cell, RefCell};
 use windows::Win32::{
-    Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW,
+    Foundation::*, Graphics::Gdi::*,
     UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 const CLIENT: (i32, i32) = (704, 412);
 const CELL: i32 = 50;
@@ -193,48 +193,10 @@ pub fn pick(owner: HWND, current: &str, accent: [u8; 3], preview: Box<dyn Fn(&st
         accepted: Cell::new(false),
     };
     unsafe {
-        let module: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = WNDCLASSW {
-            style: CS_DBLCLKS,
-            lpfnWndProc: Some(wndproc),
-            hInstance: module,
-            hIcon: LoadIconW(Some(module), PCWSTR(1 as _))?,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("L99IconPicker"),
-            ..Default::default()
-        };
-        RegisterClassW(&class); // 두 번째부터는 이미 등록되어 있다.
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, class.lpszClassName, w!("아이콘 고르기"), style,
-            CW_USEDEFAULT, CW_USEDEFAULT, 100, 100, Some(owner), None, Some(module), None)?;
-        dark_title(hwnd);
-        // 편집기와 같은 모니터의 배율로 맞춘 다음 편집기 가운데에 놓는다.
-        fit_window(hwnd, style, CLIENT)?;
-        let (mut outer, mut own) = (RECT::default(), RECT::default());
-        if GetWindowRect(owner, &mut outer).is_ok() && GetWindowRect(hwnd, &mut own).is_ok() {
-            let x = (outer.left + outer.right - own.right + own.left) / 2;
-            let y = (outer.top + outer.bottom - own.bottom + own.top) / 2;
-            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        drop(picker.theme.replace(Theme::new(fit_client(hwnd, style, CLIENT))));
-        picker.load_art();
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const picker as isize);
-        let _ = EnableWindow(owner, false);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-
-        let mut msg = MSG::default();
-        while !picker.done.get() {
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                PostQuitMessage(msg.wParam.0 as i32); // 바깥 반복문도 끝나게 한다.
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        // 창을 없애기 전에 편집기를 풀어야 다른 프로그램으로 초점이 넘어가지 않는다.
-        let _ = EnableWindow(owner, true);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let _ = DestroyWindow(hwnd);
+        modal(owner, w!("L99IconPicker"), w!("아이콘 고르기"), CLIENT, wndproc, &raw const picker as isize, &picker.done, |theme| {
+            drop(picker.theme.replace(theme));
+            picker.load_art();
+        })?;
     }
     Ok(picker.accepted.get().then(|| picker.icon()))
 }

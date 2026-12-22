@@ -2,9 +2,9 @@
 //!
 //! 패킷은 `5A A5`, 뒤에 남은 길이(24비트 BE), 명령, 주소(BE), 내용, CRC16이다. 128KB마다
 //! 저장 명령을 보내고, 기기가 돌려주는 CRC32로 방금 기록한 내용을 확인한다.
-use crate::{layout::crc, media::{Media, Slot}, pixels::crc16, serial::{Channel, Port, Progress}};
-use anyhow::{Result, bail, ensure};
-use std::time::{Duration, Instant};
+use crate::{keep, layout::crc, media::{Media, Slot}, pixels::crc16, serial::{Channel, Port, Progress}};
+use anyhow::{Context, Result, bail, ensure};
+use std::{path::Path, time::{Duration, Instant}};
 
 const CHUNK: usize = 2048;
 const REGION: usize = 0x2_0000;
@@ -89,11 +89,35 @@ pub fn write(link: &mut impl Channel, slot: Slot, blob: &[u8], progress: Progres
     Ok(())
 }
 
-pub fn upload(slot: Slot, media: &Media, progress: Progress) -> Result<Duration> {
+/// 넣은 내용과 걸린 시간.
+pub fn upload(slot: Slot, media: &Media, progress: Progress) -> Result<(Vec<u8>, Duration)> {
     let mut port = Port::find()?;
     let blob = media.blob();
     let started = Instant::now();
     write(&mut port, slot, &blob, progress)?;
+    Ok((blob, started.elapsed()))
+}
+
+/// 여러 자리를 차례로 채운다. 진행률은 전체 크기를 기준으로 한다.
+fn write_all(link: &mut impl Channel, pictures: &[(Slot, Vec<u8>)], progress: Progress) -> Result<()> {
+    let total: usize = pictures.iter().map(|p| p.1.len()).sum();
+    let mut before = 0;
+    for (slot, blob) in pictures {
+        write(link, *slot, blob, &mut |_, percent| {
+            progress(&format!("{} 복원", slot.name()), (before as f64 + blob.len() as f64 * percent / 100.0) / total as f64 * 100.0);
+        }).with_context(|| format!("{} 자리에서 멈췄습니다.", slot.name()))?;
+        before += blob.len();
+    }
+    Ok(())
+}
+
+/// 보관한 그림을 모두 다시 넣는다.
+pub fn restore(root: &Path, progress: Progress) -> Result<Duration> {
+    let pictures = keep::load(root)?;
+    ensure!(!pictures.is_empty(), "보관한 그림이 없습니다.");
+    let mut port = Port::find()?;
+    let started = Instant::now();
+    write_all(&mut port, &pictures, progress)?;
     Ok(started.elapsed())
 }
 
@@ -170,6 +194,27 @@ mod tests {
         assert_eq!(*link.flash.keys().next().unwrap(), Slot::Photo.base());
         assert!(link.flash.values().flatten().copied().eq(blob()));
         assert_eq!(link.packets, 64 + 64 + 3 + 3);
+    }
+
+    #[test]
+    fn restoring_fills_every_slot_in_order() {
+        let pictures = [(Slot::Background, vec![1; 3000]), (Slot::Gif, blob())];
+        let (mut link, mut last, mut stages) = (Panel::default(), 0.0, vec![]);
+        write_all(&mut link, &pictures, &mut |stage, p| {
+            assert!(p >= last);
+            last = p;
+            stages.push(stage.to_owned());
+        }).unwrap();
+        stages.dedup();
+        assert_eq!((last, stages), (100.0, vec!["배경 복원".to_owned(), "GIF 복원".into()]));
+        for (slot, blob) in &pictures {
+            let end = slot.base() + slot.capacity() as u32;
+            assert!(link.flash.range(slot.base()..end).flat_map(|c| c.1).eq(blob));
+        }
+        // 앞자리에서 실패하면 뒷자리는 건드리지 않는다.
+        let mut link = Panel { corrupt: true, ..Default::default() };
+        let error = write_all(&mut link, &pictures, &mut |_, _| {}).unwrap_err();
+        assert!(error.to_string().contains("배경") && link.flash.keys().all(|a| *a < Slot::Photo.base()));
     }
 
     #[test]

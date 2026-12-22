@@ -1,9 +1,11 @@
 //! AULA L99 화면 편집기의 핵심 로직. UI(`main.rs`)와 분리해 장치 없이 시험할 수 있다.
+pub mod cut;
 pub mod deck;
 pub mod desktop;
 pub mod glyphs;
 pub mod icons;
 pub mod isp;
+pub mod keep;
 pub mod keyboard;
 pub mod keymap;
 pub mod launch;
@@ -17,6 +19,7 @@ pub mod settings;
 pub mod text;
 pub mod theme;
 pub mod updater;
+pub mod video;
 
 /// 널 종료 UTF-16 문자열.
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {

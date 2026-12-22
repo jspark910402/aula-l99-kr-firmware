@@ -108,7 +108,7 @@ pub fn set_aside(root: &Path) -> Result<()> {
 }
 
 /// 새 내용을 옆에 다 쓴 다음 이름을 바꾼다. 쓰다가 전원이 꺼져도 전의 파일은 온전하다.
-fn replace(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn replace(path: &Path, content: &[u8]) -> Result<()> {
     let fresh = path.with_extension("new");
     let write = || -> std::io::Result<()> {
         fs::create_dir_all(path.parent().unwrap_or(path))?;

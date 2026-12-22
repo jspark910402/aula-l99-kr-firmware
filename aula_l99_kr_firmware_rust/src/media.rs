@@ -1,9 +1,9 @@
-//! 배경·사진 액자 이미지와 GIF를 키보드 화면 형식으로 바꾼다. 장치에는 쓰지 않는다.
+//! 배경·사진 액자 이미지와 GIF, 영상을 키보드 화면 형식으로 바꾼다. 장치에는 쓰지 않는다.
 //!
 //! GIF 컨테이너는 제조사 기준 화면의 애니메이션을 풀어 다시 만들었을 때 바이트까지 같다.
-use crate::pixels::crc16;
+use crate::{cut::{Area, Cut}, pixels::crc16, video::Video};
 use anyhow::{Context, Result, bail, ensure};
-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, Rgba, RgbaImage, codecs::gif::GifDecoder, imageops::FilterType};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, Rgba, RgbaImage, codecs::gif::GifDecoder, imageops::{FilterType, crop_imm}};
 use std::{fs::File, io::BufReader, path::Path};
 
 pub const WIDTH: u32 = 320;
@@ -11,6 +11,14 @@ pub const HEIGHT: u32 = 480;
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;
 /// 제조사 프로그램의 최대 프레임 수.
 const MAX_FRAMES: usize = 200;
+/// 영상으로 다루는 확장자.
+pub const VIDEOS: [&str; 8] = ["mp4", "mov", "m4v", "avi", "wmv", "mkv", "webm", "3gp"];
+/// 영상에서 쓸 수 있는 구간의 길이와, 처음 골랐을 때의 길이(ms).
+pub const SHORTEST: u32 = 500;
+pub const LONGEST: u32 = 60_000;
+pub const DEFAULT_RANGE: u32 = 11_000;
+/// 영상 프레임 사이의 가장 짧은 간격(ms). 1초에 15장쯤이다.
+const SMOOTHEST: u32 = 66;
 const ENTRY: usize = 20;
 const FRAME_HEADER: usize = 12 + 4 + 512;
 
@@ -61,7 +69,14 @@ fn to888(c: u16) -> [u8; 3] {
 }
 
 /// 투명한 곳은 검게 하고 화면 크기에 맞춘다.
-fn place(mut im: RgbaImage, fit: Fit) -> Vec<u16> {
+fn place(im: RgbaImage, fit: Fit, area: Option<Area>) -> Vec<u16> {
+    let mut im = match area {
+        Some(area) if fit == Fit::Fill => {
+            let (x, y, w, h) = area.pixels(im.dimensions());
+            crop_imm(&im, x, y, w, h).to_image()
+        }
+        _ => im,
+    };
     for p in im.pixels_mut() {
         let a = p[3] as u16;
         *p = Rgba([(p[0] as u16 * a / 255) as u8, (p[1] as u16 * a / 255) as u8, (p[2] as u16 * a / 255) as u8, 255]);
@@ -232,7 +247,8 @@ fn gif_frames(path: &Path) -> Result<image::Frames<'static>> {
     Ok(decoder.into_frames())
 }
 
-fn load_gif(path: &Path, fit: Fit) -> Result<Media> {
+/// 프레임마다 보이는 시간(ms).
+fn gif_delays(path: &Path) -> Result<Vec<u32>> {
     let mut delays = vec![];
     for frame in gif_frames(path)? {
         let (numerator, denominator) = frame.context("GIF가 손상되었습니다.")?.delay().numer_denom_ms();
@@ -240,17 +256,33 @@ fn load_gif(path: &Path, fit: Fit) -> Result<Media> {
         delays.push(if ms <= 10 { 100 } else { ms }); // 브라우저와 같은 규칙
         ensure!(delays.len() <= 10_000, "GIF 프레임이 너무 많습니다. 짧은 GIF를 골라 주세요.");
     }
+    Ok(delays)
+}
+
+/// 구간에 절반 넘게 걸치는 프레임의 범위.
+fn within(delays: &[u32], range: Option<(u32, u32)>) -> std::ops::Range<usize> {
+    let Some((from, to)) = range else { return 0..delays.len() };
+    let mut end = 0;
+    let middles: Vec<u32> = delays.iter().map(|d| { end += d; end - d / 2 }).collect();
+    let first = middles.partition_point(|m| *m < from);
+    first..middles.partition_point(|m| *m < to).max(first)
+}
+
+fn load_gif(path: &Path, fit: Fit, cut: &Cut) -> Result<Media> {
+    let delays = gif_delays(path)?;
+    let used = within(&delays, cut.range);
+    let (skip, delays) = (used.start, &delays[used]);
     ensure!(delays.len() >= 2, "움직이지 않는 GIF입니다. 배경이나 사진 액자에 넣어 주세요.");
     // 단순한 그림은 200프레임까지 들어가고, 복잡한 그림은 압축되지 않는 크기로 다시 계산한다.
     for limit in [MAX_FRAMES, Slot::Gif.capacity() / (ENTRY + FRAME_HEADER + PIXELS)] {
-        let (picked, delay) = schedule(&delays, limit);
+        let (picked, delay) = schedule(delays, limit);
         let mut frames: Vec<Frame> = Vec::with_capacity(picked.len());
         let mut size = 0;
-        for (number, source) in gif_frames(path)?.enumerate() {
+        for (number, source) in gif_frames(path)?.skip(skip).enumerate() {
             let source = source?;
             let copies = picked.iter().filter(|p| **p == number).count();
             if copies > 0 {
-                let frame = quantize(&place(source.into_buffer(), fit));
+                let frame = quantize(&place(source.into_buffer(), fit, cut.area));
                 size += copies * (ENTRY + frame.encode().len());
                 frames.extend(std::iter::repeat_n(frame, copies));
             }
@@ -265,14 +297,78 @@ fn load_gif(path: &Path, fit: Fit) -> Result<Media> {
     bail!("GIF가 키보드 저장 공간보다 큽니다.")
 }
 
-/// 파일을 읽어 고른 자리에 맞는 형식으로 바꾼다.
-pub fn load(path: &Path, slot: Slot, fit: Fit) -> Result<Media> {
+pub fn is_video(path: &Path) -> bool {
+    let kind = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    VIDEOS.contains(&kind.as_str())
+}
+
+/// 영상에서 쓸 구간. 정하지 않았으면 앞부분.
+fn video_range(duration: u32, range: Option<(u32, u32)>) -> (u32, u32) {
+    let (from, to) = range.unwrap_or((0, DEFAULT_RANGE));
+    let from = from.min(duration.saturating_sub(SHORTEST));
+    (from, to.clamp(from + SHORTEST, from + LONGEST).min(duration.max(from + SHORTEST)))
+}
+
+/// 구간 길이에 맞는 프레임 수와 간격(ms). 길면 간격을 늘려 전체 길이를 유지한다.
+pub fn video_steps(length: u32) -> (u32, u32) {
+    let limit = (Slot::Gif.capacity() / (ENTRY + FRAME_HEADER + PIXELS)) as u32;
+    let step = length.div_ceil(limit).max(SMOOTHEST);
+    ((length / step).max(2), step)
+}
+
+fn load_video(path: &Path, fit: Fit, cut: &Cut) -> Result<Media> {
+    let mut video = Video::open(path)?;
+    let (from, to) = video_range(video.duration, cut.range);
+    let (count, step) = video_steps(to - from);
+    video.seek(from)?;
+    let mut shown = video.next()?.context("영상에 장면이 없습니다.")?;
+    let mut ahead = video.next()?;
+    // 읽기는 차례로, 오래 걸리는 변환은 나누어 한다.
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    let mut frames: Vec<Frame> = Vec::with_capacity(count as usize);
+    let mut waiting: Vec<RgbaImage> = vec![];
+    for i in 0..count {
+        let at = from + i * step;
+        while let Some(next) = ahead.take_if(|next| next.ms <= at) {
+            shown = next;
+            ahead = video.next()?;
+        }
+        waiting.push(shown.picture()?);
+        if waiting.len() == workers || i + 1 == count {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = waiting.drain(..).map(|im| scope.spawn(move || quantize(&place(im, fit, cut.area)))).collect();
+                frames.extend(jobs.into_iter().map(|job| job.join().unwrap()));
+            });
+        }
+    }
+    Ok(Media::Gif { frames, delay: step as u16 })
+}
+
+/// 움직이는 파일이면 전체 길이(ms).
+pub fn length(path: &Path) -> Result<Option<u32>> {
+    if is_video(path) {
+        return Ok(Some(Video::open(path)?.duration));
+    }
+    if ImageReader::open(path)?.with_guessed_format()?.format() == Some(image::ImageFormat::Gif) {
+        let delays = gif_delays(path)?;
+        return Ok((delays.len() > 1).then(|| delays.iter().sum()));
+    }
+    Ok(None)
+}
+
+/// 자르기 전의 장면 하나. 움직이지 않는 그림이면 `ms`는 쓰지 않는다.
+pub fn still(path: &Path, ms: u32) -> Result<RgbaImage> {
+    if is_video(path) {
+        return Video::open(path)?.at(ms);
+    }
     let reader = || -> Result<_> {
         Ok(ImageReader::open(path).with_context(|| format!("파일을 열 수 없습니다: {}", path.display()))?.with_guessed_format()?)
     };
-    if slot == Slot::Gif {
-        ensure!(reader()?.format() == Some(image::ImageFormat::Gif), "GIF 자리에는 GIF 파일만 넣을 수 있습니다.");
-        return load_gif(path, fit);
+    if ms > 0 && reader()?.format() == Some(image::ImageFormat::Gif) {
+        let mut end = 0;
+        let delays = gif_delays(path)?;
+        let index = delays.iter().position(|d| { end += d; ms < end }).unwrap_or(delays.len() - 1);
+        return Ok(gif_frames(path)?.nth(index).context("GIF가 손상되었습니다.")??.into_buffer());
     }
     let (w, h) = reader()?.into_dimensions().context("지원하지 않는 이미지입니다.")?;
     ensure!(w as u64 * h as u64 <= 100_000_000, "이미지가 너무 큽니다(1억 화소까지).");
@@ -280,7 +376,20 @@ pub fn load(path: &Path, slot: Slot, fit: Fit) -> Result<Media> {
     let orientation = decoder.orientation()?; // 휴대전화 사진의 회전 정보
     let mut im = DynamicImage::from_decoder(decoder).context("이미지를 읽을 수 없습니다.")?;
     im.apply_orientation(orientation);
-    Ok(Media::Image(place(im.into_rgba8(), fit)))
+    Ok(im.into_rgba8())
+}
+
+/// 파일을 읽어 고른 자리에 맞는 형식으로 바꾼다.
+pub fn load(path: &Path, slot: Slot, fit: Fit, cut: &Cut) -> Result<Media> {
+    if slot == Slot::Gif {
+        if is_video(path) {
+            return load_video(path, fit, cut);
+        }
+        let format = ImageReader::open(path).with_context(|| format!("파일을 열 수 없습니다: {}", path.display()))?.with_guessed_format()?.format();
+        ensure!(format == Some(image::ImageFormat::Gif), "GIF 자리에는 GIF나 영상만 넣을 수 있습니다.");
+        return load_gif(path, fit, cut);
+    }
+    Ok(Media::Image(place(still(path, cut.range.map_or(0, |r| r.0))?, fit, cut.area)))
 }
 
 #[cfg(test)]
@@ -315,28 +424,78 @@ mod tests {
     fn gif_becomes_uniform_frames() {
         let dir = tempfile::tempdir().unwrap();
         let path = gif(dir.path(), &[(solid([255, 0, 0]), 50), (solid([0, 0, 255]), 100)]);
-        let media = load(&path, Slot::Gif, Fit::Fill).unwrap();
+        let media = load(&path, Slot::Gif, Fit::Fill, &Cut::default()).unwrap();
         let Media::Gif { frames, delay } = &media else { panic!() };
         assert_eq!((frames.len(), *delay), (3, 50));
         assert_eq!((media.preview(0)[(5, 5)], media.preview(2)[(5, 5)]), (Rgba([255, 0, 0, 255]), Rgba([0, 0, 255, 255])));
         // 단색 프레임은 256픽셀 묶음 600개로 압축된다.
         assert_eq!(media.blob().len(), 3 * (ENTRY + FRAME_HEADER + 1200));
         // 같은 파일을 사진 자리에 넣으면 첫 장면을 쓴다.
-        assert!(matches!(load(&path, Slot::Photo, Fit::Fill).unwrap(), Media::Image(p) if p.iter().all(|c| *c == 0xF800)));
+        assert!(matches!(load(&path, Slot::Photo, Fit::Fill, &Cut::default()).unwrap(), Media::Image(p) if p.iter().all(|c| *c == 0xF800)));
         let still = gif(dir.path(), &[(solid([1, 2, 3]), 50)]);
-        assert!(load(&still, Slot::Gif, Fit::Fill).is_err());
+        assert!(load(&still, Slot::Gif, Fit::Fill, &Cut::default()).is_err());
+    }
+
+    #[test]
+    fn cut_uses_only_the_chosen_part_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        // 세로로 긴 그림의 아래쪽만 쓴다.
+        let tall = RgbaImage::from_fn(32, 96, |_, y| if y < 48 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) });
+        let green = RgbaImage::from_pixel(32, 96, Rgba([0, 255, 0, 255]));
+        let path = gif(dir.path(), &[(green.clone(), 100), (tall.clone(), 100), (tall, 100), (green, 100)]);
+        let cut = Cut { area: Some(Area { x: 0.0, y: 48.0, w: 32.0 }), range: Some((100, 300)) };
+        let media = load(&path, Slot::Gif, Fit::Fill, &cut).unwrap();
+        assert_eq!(media.frames(), 2);
+        assert!((0..2).all(|i| media.preview(i).pixels().all(|p| *p == Rgba([0, 0, 255, 255]))));
+        // 사진 자리에는 구간의 첫 장면이 들어간다.
+        assert!(load(&path, Slot::Photo, Fit::Fill, &cut).unwrap().preview(0).pixels().all(|p| *p == Rgba([0, 0, 255, 255])));
+        assert_eq!(length(&path).unwrap(), Some(400));
+        assert_eq!(still(&path, 350).unwrap()[(0, 0)], Rgba([0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn video_becomes_gif() {
+        use crate::video::tests::{near, write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.mp4");
+        // 왼쪽 위는 늘 빨강. 나머지는 1초마다 초록, 파랑, 흰색.
+        let colors = [[0, 255, 0], [0, 0, 255], [255, 255, 255]];
+        write(&path, (320, 640), 30, 90, 0, |i, _, y| if y < 160 { [255, 0, 0] } else { colors[i as usize / 30] });
+        let cut = Cut { area: Some(Area { x: 0.0, y: 160.0, w: 320.0 }), range: Some((500, 2500)) };
+        let media = load(&path, Slot::Gif, Fit::Fill, &cut).unwrap();
+        let Media::Gif { frames, delay } = &media else { panic!() };
+        assert_eq!((frames.len(), *delay), (30, 66));
+        for (i, color) in [(0, 0), (6, 0), (9, 1), (21, 1), (24, 2), (29, 2)] {
+            let im = media.preview(i);
+            assert!(near(&im[(160, 12)], colors[color]) && near(&im[(160, 470)], colors[color]), "{i} {:?}", im[(160, 240)]);
+        }
+        assert!(media.blob().len() <= Slot::Gif.capacity());
+        assert!(near(&load(&path, Slot::Photo, Fit::Fill, &cut).unwrap().preview(0)[(160, 240)], colors[0]));
+    }
+
+    #[test]
+    fn long_videos_keep_their_length_and_fit() {
+        for length in [SHORTEST, 5000, DEFAULT_RANGE, 11_100, 30_000, LONGEST] {
+            let (count, step) = video_steps(length);
+            assert!((count * step).abs_diff(length) <= step, "{length}");
+            assert!(count as usize * (ENTRY + FRAME_HEADER + PIXELS) <= Slot::Gif.capacity());
+        }
+        assert_eq!(video_range(3000, None), (0, 3000));
+        assert_eq!(video_range(90_000, Some((80_000, 200_000))), (80_000, 90_000));
+        assert_eq!(video_range(200_000, Some((10_000, 200_000))), (10_000, 10_000 + LONGEST));
+        assert_eq!(video_range(100, Some((900, 100))), (0, SHORTEST));
     }
 
     #[test]
     fn fit_modes() {
         let mut im = RgbaImage::from_pixel(200, 100, Rgba([255; 4]));
         (0..100).for_each(|y| im.put_pixel(0, y, Rgba([255, 0, 0, 255])));
-        assert!(place(im.clone(), Fit::Fill).iter().all(|c| *c == 0xFFFF)); // 양옆이 잘린다
-        let contain = place(im, Fit::Contain);
+        assert!(place(im.clone(), Fit::Fill, None).iter().all(|c| *c == 0xFFFF)); // 양옆이 잘린다
+        let contain = place(im, Fit::Contain, None);
         let row = |y: usize| &contain[y * WIDTH as usize..][..WIDTH as usize];
         assert!(row(0).iter().chain(row(479)).all(|c| *c == 0));
         assert_eq!(row(240)[160], 0xFFFF);
-        assert!(place(RgbaImage::new(9, 9), Fit::Fill).iter().all(|c| *c == 0)); // 투명
+        assert!(place(RgbaImage::new(9, 9), Fit::Fill, None).iter().all(|c| *c == 0)); // 투명
     }
 
     #[test]

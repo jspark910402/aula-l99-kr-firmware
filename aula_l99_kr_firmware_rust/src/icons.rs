@@ -91,11 +91,11 @@ fn shell_icon(target: &Target) -> Result<RgbaImage> {
     }
 }
 
-pub fn source(root: &Path, row: &Row) -> Result<Source> {
+pub fn source(root: &Path, theme: &Theme, row: &Row) -> Result<Source> {
     let chosen = row.icon.as_str();
     if glyphs::is_id(chosen) {
-        let (code, color) = glyphs::parse(chosen).context("고른 아이콘을 알 수 없습니다. 다시 골라 주세요.")?;
-        return Ok(Source::Image(glyphs::draw(code, color, 44)?));
+        let (code, tint) = glyphs::parse(chosen).context("고른 아이콘을 알 수 없습니다. 다시 골라 주세요.")?;
+        return Ok(Source::Image(glyphs::draw(code, tint.unwrap_or(theme.accent), 44)?));
     }
     if !chosen.is_empty() {
         return picture_file(&root.join(chosen)).map(Source::Image);
@@ -111,13 +111,13 @@ pub fn source(root: &Path, row: &Row) -> Result<Source> {
 
 /// 버튼 그림. 키보드에 기록되는 것과 같다.
 pub fn render(root: &Path, theme: &Theme, row: &Row) -> Result<RgbaImage> {
-    modern::tile(theme, row, &source(root, row)?)
+    modern::tile(theme, row, &source(root, theme, row)?)
 }
 
 /// 고른 홈 메뉴 아이콘. 고르지 않은 자리는 `Empty`.
-pub fn home_sources(root: &Path, home: &[String]) -> Result<Vec<Source>> {
+pub fn home_sources(root: &Path, theme: &Theme, home: &[String]) -> Result<Vec<Source>> {
     home.iter().zip(modern::MENU)
-        .map(|(icon, name)| source(root, &Row { icon: icon.clone(), ..Default::default() }).with_context(|| format!("홈 메뉴 {name}")))
+        .map(|(icon, name)| source(root, theme, &Row { icon: icon.clone(), ..Default::default() }).with_context(|| format!("홈 메뉴 {name}")))
         .collect()
 }
 
@@ -127,6 +127,6 @@ pub fn pictures(root: &Path, settings: &Settings) -> Result<Vec<RgbaImage>> {
     for (row, key) in settings.rows.iter().zip(KEYS) {
         pictures.push(render(root, &settings.theme, row).with_context(|| format!("숫자패드 {key} 버튼"))?);
     }
-    pictures.extend(modern::home(&settings.theme, &home_sources(root, &settings.home)?)?);
+    pictures.extend(modern::home(&settings.theme, &home_sources(root, &settings.theme, &settings.home)?)?);
     Ok(pictures)
 }

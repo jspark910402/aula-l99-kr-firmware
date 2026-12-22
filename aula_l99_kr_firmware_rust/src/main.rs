@@ -407,7 +407,7 @@ impl App {
 
     fn compose_home(&self) -> Result<RgbaImage> {
         let (theme, home) = { let m = self.model.borrow(); (m.theme, m.home.clone()) };
-        modern::home_screen(&theme, &icons::home_sources(&self.root, &home)?)
+        modern::home_screen(&theme, &icons::home_sources(&self.root, &theme, &home)?)
     }
 
     fn choose_image(&self) {
@@ -416,7 +416,7 @@ impl App {
         let Some(path) = open_file(self.hwnd, "아이콘 이미지 선택", filter) else { return };
         // 읽을 수 있는지 확인한 다음에만 복사한다.
         let probe = Row { icon: path.to_string_lossy().into_owned(), ..Default::default() };
-        let result = icons::source(&self.root, &probe).and_then(|_| settings::import_icon(&self.root, &place, &path));
+        let result = icons::source(&self.root, &self.model.borrow().theme, &probe).and_then(|_| settings::import_icon(&self.root, &place, &path));
         match result {
             Ok(icon) => self.set_icon(icon),
             Err(e) => self.error("이 그림은 쓸 수 없습니다", &e),
@@ -431,13 +431,14 @@ impl App {
                 let mut home = home.clone();
                 home[i] = icon.into();
                 let (x, y, w, h) = modern::menu_rect(i);
-                Ok(image::imageops::crop_imm(&modern::home_screen(&theme, &icons::home_sources(&root, &home)?)?, x, y, w, h).to_image())
+                Ok(image::imageops::crop_imm(&modern::home_screen(&theme, &icons::home_sources(&root, &theme, &home)?)?, x, y, w, h).to_image())
             })
         } else {
             let (theme, row) = { let m = self.model.borrow(); (m.theme, m.rows[self.selected.get()].clone()) };
             Box::new(move |icon| icons::render(&root, &theme, &Row { icon: icon.into(), ..row.clone() }))
         };
-        match picker::pick(self.hwnd, &self.icon(), preview) {
+        let accent = self.model.borrow().theme.accent;
+        match picker::pick(self.hwnd, &self.icon(), accent, preview) {
             Ok(Some(icon)) => self.set_icon(icon),
             Ok(None) => {}
             Err(e) => self.error("아이콘 고르기 실패", &e),

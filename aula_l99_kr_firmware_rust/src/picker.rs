@@ -26,6 +26,8 @@ struct Picker {
     theme: RefCell<Theme>,
     /// 흰색으로 그린 그림. 화면에 낼 때 색을 입힌다. 이 Windows에 없는 것은 None.
     art: RefCell<Vec<Option<RgbaImage>>>,
+    /// 키보드 테마의 강조색. 첫 번째 색이다.
+    accent: [u8; 3],
     glyph: Cell<usize>,
     color: Cell<usize>,
     done: Cell<bool>,
@@ -110,12 +112,12 @@ impl Picker {
                 rounded((x, y, w, h), 15, FG);
                 rounded((x + 2, y + 2, w - 4, h - 4), 13, BG);
             }
-            rounded((x + 5, y + 5, w - 10, h - 10), 10, *color);
+            rounded((x + 5, y + 5, w - 10, h - 10), 10, color.unwrap_or(self.accent));
         }
         let (x, y, w, h) = cell(self.glyph.get());
         rounded((x + 2, y + 2, w - 4, h - 4), 10, ACCENT);
         rounded((x + 4, y + 4, w - 8, h - 8), 8, PANEL);
-        let color = COLORS[self.color.get()];
+        let color = COLORS[self.color.get()].unwrap_or(self.accent);
         for (i, art) in self.art.borrow().iter().enumerate() {
             let Some(art) = art else { continue };
             let r = theme.rect(cell(i));
@@ -134,7 +136,7 @@ impl Picker {
             let width = (h * tile.width() as i32 / tile.height() as i32).min(w);
             blit(dc, &back, theme.rect(at((x + (w - width) / 2, y, width, h))));
         }
-        theme.text(dc, Font::Bold, FG, at(TITLE), "색과 그림을 골라 주세요", DT_LEFT);
+        theme.text(dc, Font::Bold, FG, at(TITLE), "색과 그림을 골라 주세요 (첫 번째는 테마 색)", DT_LEFT);
         theme.text(dc, Font::Small, MUTED, at(NAME), GLYPHS[self.glyph.get()].1, DT_CENTER);
         for (area, text, primary) in [(APPLY, "이 아이콘 쓰기", true), (CANCEL, "취소", false)] {
             let look = Look { text: text.into(), back: BG, primary, selected: false, check: None, pressed: false, disabled: false, focused: false };
@@ -178,13 +180,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 /// 고른 아이콘의 저장 값. 취소하면 None.
-pub fn pick(owner: HWND, current: &str, preview: Box<dyn Fn(&str) -> Result<RgbaImage>>) -> Result<Option<String>> {
+pub fn pick(owner: HWND, current: &str, accent: [u8; 3], preview: Box<dyn Fn(&str) -> Result<RgbaImage>>) -> Result<Option<String>> {
     let (code, color) = glyphs::parse(current).unwrap_or((GLYPHS[0].0, COLORS[0]));
     let picker = Picker {
         preview,
         theme: RefCell::new(Theme::new(unsafe { GetDpiForWindow(owner) })),
         art: RefCell::default(),
         glyph: Cell::new(GLYPHS.iter().position(|g| g.0 == code).unwrap_or(0)),
+        accent,
         color: Cell::new(COLORS.iter().position(|c| *c == color).unwrap_or(0)),
         done: Cell::new(false),
         accepted: Cell::new(false),

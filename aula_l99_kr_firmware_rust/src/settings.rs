@@ -1,5 +1,5 @@
 //! 프로그램 폴더의 `data`에 저장하는 설정과 사용자 아이콘.
-use crate::{keymap::Map, modern::MENU, theme::{Color, Theme}};
+use crate::{glyphs, keymap::Map, modern::MENU, theme::{Color, Theme}};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{ErrorKind, Write}, path::{Path, PathBuf}, time::SystemTime};
@@ -38,6 +38,9 @@ pub struct Row {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
+    /// 이 구조의 버전. 예전 파일에는 없거나 1이다.
+    #[serde(default)]
+    version: u32,
     #[serde(rename = "buttons")]
     pub rows: Vec<Row>,
     /// 키보드 홈 메뉴의 아이콘. 빈 값은 기본 그림.
@@ -51,9 +54,11 @@ pub struct Settings {
     #[serde(default)]
     pub keymap: Map,
 }
+const VERSION: u32 = 2;
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], theme: Theme::default(), keys: Keys::default(), keymap: Map::new() }
+        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], theme: Theme::default(), keys: Keys::default(), keymap: Map::new() }
     }
 }
 
@@ -79,6 +84,15 @@ impl Settings {
         // 버튼이나 메뉴가 늘어난 새 버전에서도 예전 설정을 쓴다.
         settings.rows.resize_with(SLOTS, Row::default);
         settings.home.resize_with(MENU.len(), String::new);
+        if settings.version < 2 {
+            // 전에는 고르기 창의 첫 색이 노란색이었다. 색을 따로 고르지 않은 아이콘이므로 테마를 따라가게 한다.
+            for icon in settings.rows.iter_mut().map(|row| &mut row.icon).chain(&mut settings.home) {
+                if let Some((code, Some([255, 221, 68]))) = glyphs::parse(icon) {
+                    *icon = glyphs::id(code, None);
+                }
+            }
+            settings.version = VERSION;
+        }
         Ok(settings)
     }
 
@@ -132,7 +146,7 @@ mod tests {
         all.theme.accent = [1, 2, 3];
         all.keymap = Map::from([(96, Bind::Key { mods: 64, usage: 0 }), (120, Bind::Off), (55, Bind::Media(0xe9))]);
         all.keys = Keys { effect: 7, color: Some([4, 5, 6]), sleep: Some(0), ..Keys::default() };
-        all.home[2] = crate::glyphs::id(0xE706, [1, 2, 3]);
+        all.home[2] = glyphs::id(0xE706, Some([1, 2, 3]));
         all.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()).unwrap(), all);
         assert_eq!(fs::read_dir(dir.path().join("data")).unwrap().count(), 1);
@@ -145,6 +159,20 @@ mod tests {
             replace(&file(dir.path()), bad.as_bytes()).unwrap();
             assert!(Settings::load(dir.path()).is_err());
         }
+    }
+
+    #[test]
+    fn old_yellow_icons_follow_the_theme_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let yellow = glyphs::id(0xE786, Some([255, 221, 68]));
+        let row = format!(r#"{{"icon":"{yellow}"}}"#);
+        replace(&file(dir.path()), format!(r#"{{"buttons":[{row}]}}"#).as_bytes()).unwrap();
+        let mut loaded = Settings::load(dir.path()).unwrap();
+        assert_eq!(loaded.rows[0].icon, "glyph:E786:theme");
+        // 그 뒤에 직접 고른 노란색은 그대로 둔다.
+        loaded.rows[0].icon = yellow;
+        loaded.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap(), loaded);
     }
 
     #[test]

@@ -243,7 +243,7 @@ fn modern_page_is_well_formed() {
 fn renders_real_shell_icons() {
     l99::launch::init_com();
     let row = Row { name: "탐색기".into(), target: r"%SystemRoot%\explorer.exe".into(), icon: String::new() };
-    assert!(matches!(icons::source(&root(), &row).unwrap(), Source::Image(_)));
+    assert!(matches!(icons::source(&root(), &Theme::default(), &row).unwrap(), Source::Image(_)));
     assert_eq!(icons::render(&root(), &Theme::default(), &row).unwrap().dimensions(), (92, 90));
 }
 
@@ -264,8 +264,8 @@ fn firmware_package_is_complete_and_remembered() {
     }
     let mut settings = Settings::default();
     settings.rows = rows;
-    settings.home[1] = l99::glyphs::id(0xE945, [68, 221, 221]);
-    settings.home[10] = l99::glyphs::id(0xE99A, [255, 119, 187]);
+    settings.home[1] = l99::glyphs::id(0xE945, Some([68, 221, 221]));
+    settings.home[10] = l99::glyphs::id(0xE99A, None);
     settings.theme = Theme { accent: theme::ACCENTS[5], card: theme::CARDS[2], background: theme::BACKGROUNDS[2] };
     let tiles = icons::pictures(temp, &settings).unwrap();
     let exe = updater::prepare(temp, &settings.theme, &tiles).unwrap();

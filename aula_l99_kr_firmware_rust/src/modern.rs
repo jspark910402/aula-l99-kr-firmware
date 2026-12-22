@@ -141,7 +141,12 @@ fn label(row: &Row) -> String {
 pub fn tile(theme: &Theme, row: &Row, icon: &Source) -> Result<RgbaImage> {
     let mut im = theme.image("card")?;
     let picture = match icon {
-        Source::Empty => theme.image("plus")?,
+        Source::Empty => {
+            let mut plus = theme.image("plus")?;
+            let [r, g, b] = theme.accent;
+            plus.pixels_mut().for_each(|p| p.0 = [r, g, b, (p[3] as u32 * 7 / 10) as u8]);
+            plus
+        }
         Source::Web => theme.image("web")?,
         Source::File => theme.image("file")?,
         Source::Image(picture) => {

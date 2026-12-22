@@ -24,24 +24,32 @@ pub const GLYPHS: [(u16, &str); 60] = [
     (0xEA8F, "알림"), (0xE945, "번개"), (0xEC4A, "속도"), (0xE99A, "로봇"), (0xE794, "반짝임"),
 ];
 
-pub const COLORS: [[u8; 3]; 9] = [
-    [255, 221, 68], [255, 153, 68], [255, 102, 85], [255, 119, 187], [187, 136, 255],
-    [102, 170, 255], [68, 221, 221], [85, 221, 136], [255, 255, 255],
+/// `None`은 테마의 강조색을 따라간다.
+pub type Tint = Option<[u8; 3]>;
+pub const COLORS: [Tint; 10] = [
+    None, Some([255, 221, 68]), Some([255, 153, 68]), Some([255, 102, 85]), Some([255, 119, 187]), Some([187, 136, 255]),
+    Some([102, 170, 255]), Some([68, 221, 221]), Some([85, 221, 136]), Some([255, 255, 255]),
 ];
+const THEMED: &str = "theme";
 
 /// 설정의 아이콘 칸에 이미지 경로 대신 저장하는 값.
-pub fn id(code: u16, [r, g, b]: [u8; 3]) -> String {
-    format!("{PREFIX}{code:04X}:{r:02X}{g:02X}{b:02X}")
+pub fn id(code: u16, tint: Tint) -> String {
+    let color = tint.map_or(THEMED.into(), |[r, g, b]| format!("{r:02X}{g:02X}{b:02X}"));
+    format!("{PREFIX}{code:04X}:{color}")
 }
 
 pub fn is_id(icon: &str) -> bool {
     icon.starts_with(PREFIX)
 }
 
-pub fn parse(icon: &str) -> Option<(u16, [u8; 3])> {
+pub fn parse(icon: &str) -> Option<(u16, Tint)> {
     let (code, color) = icon.strip_prefix(PREFIX)?.split_once(':')?;
+    let code = u16::from_str_radix(code, 16).ok()?;
+    if color == THEMED {
+        return Some((code, None));
+    }
     let color = (color.len() == 6).then(|| u32::from_str_radix(color, 16).ok())??;
-    Some((u16::from_str_radix(code, 16).ok()?, [(color >> 16) as u8, (color >> 8) as u8, color as u8]))
+    Some((code, Some([(color >> 16) as u8, (color >> 8) as u8, color as u8])))
 }
 
 /// 네 배로 그린 뒤 줄여서 가장자리를 부드럽게 한다.
@@ -115,7 +123,7 @@ mod tests {
     fn every_choice_is_distinct_and_inside_the_picture() {
         let mut seen: Vec<RgbaImage> = vec![];
         for (code, name) in GLYPHS {
-            let im = draw(code, COLORS[0], 44).unwrap();
+            let im = draw(code, [255; 3], 44).unwrap();
             let edge = |i: u32| [(i, 0), (i, 43), (0, i), (43, i)];
             assert!((0..44).flat_map(edge).all(|(x, y)| im.get_pixel(x, y)[3] < 200), "{name} 잘림");
             assert!(im.pixels().filter(|p| p[3] > 100).count() > 60, "{name} 비어 있음");

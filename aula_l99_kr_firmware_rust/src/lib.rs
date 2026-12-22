@@ -21,6 +21,7 @@ pub mod panel;
 pub mod pixels;
 pub mod serial;
 pub mod settings;
+pub mod song;
 pub mod text;
 pub mod theme;
 pub mod updater;

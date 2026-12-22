@@ -12,7 +12,7 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
     cut::Cut,
-    live, monitor::Load, music, weather::{self, SKIES},
+    live, monitor::Load, music, song, weather::{self, SKIES},
     deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
@@ -74,6 +74,7 @@ const STATUS_ON: i32 = 170;
 const CITY: i32 = 171;
 const MUSIC_ON: i32 = 172;
 const MUSIC_COLOR: i32 = 173;
+const SONG: i32 = 174;
 const MACRO_NAME: i32 = 180;
 const RECORD: i32 = 181;
 const UNDO: i32 = 182;
@@ -134,7 +135,7 @@ const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::
 const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator", "music", "live"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 71] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 72] = [
     (PAGE_DECK, ALL, "바로가기", (-94, 20, 84, 42)),
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -161,6 +162,7 @@ const CONTROLS: [(i32, &[Page], &str, Area); 71] = [
     (CITY, LIVE, "지역", (758, 188, 90, 34)),
     (MUSIC_COLOR, LIVE, "막대 색", (660, 262, 90, 34)),
     (MUSIC_ON, LIVE, "움직이기", (758, 262, 90, 34)),
+    (SONG, LIVE, "카드 만들기", (738, 336, 110, 34)),
     (KEY_OFF, REMAP, "사용 안 함", (652, 312, 104, 32)),
     (KEY_DEFAULT, REMAP, "원래대로", (764, 312, 104, 32)),
     (KEY_IMPORT, REMAP, "AULA 설정 가져오기", (20, 734, 170, 38)),
@@ -248,6 +250,8 @@ enum Event {
     KeysSet(&'static str, Result<()>),
     Status(live::Report),
     Music(music::State),
+    /// 만든 노래 카드의 위치.
+    Song(Result<PathBuf>),
 }
 
 /// 작업 스레드에서 창으로 이벤트를 보낸다.
@@ -291,7 +295,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | MUSIC_COLOR | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | MUSIC_COLOR | SONG | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -1172,6 +1176,17 @@ impl App {
         }
     }
 
+    /// 지금 노래를 그림으로 만들어 화면 메뉴에 연다. 키보드에는 거기서 사용자가 넣는다.
+    fn make_song_card(&self) {
+        let (theme, poster) = (self.model.borrow().theme, self.poster());
+        self.set_status("재생 중인 노래를 찾는 중입니다…");
+        std::thread::spawn(move || poster.send(Event::Song(guarded(|| {
+            let path = std::env::temp_dir().join("노래 카드.png");
+            song::card(&song::playing()?, &theme)?.save(&path)?;
+            Ok(path)
+        }))));
+    }
+
     /// 막대 색과 되돌릴 조명을 알려 준다.
     fn tune(&self) {
         let model = self.model.borrow();
@@ -1320,6 +1335,13 @@ impl App {
                     self.live_changed();
                 }
             }
+            Event::Song(Ok(path)) => {
+                self.media_slot.set(Slot::Photo);
+                self.fit.set(Fit::Fill);
+                self.show_page(Page::Screen);
+                self.open_media(path);
+            }
+            Event::Song(Err(e)) => self.set_status(format!("{e:#}")),
             Event::UpdaterClosed => {
                 self.updater.set(false);
                 keyboard::pause(self.busy.get());
@@ -1483,6 +1505,7 @@ impl App {
                 self.play_bars();
                 self.set_status(if on { "키보드 홈에서 음악을 누르면 막대가 보입니다. 움직이는 동안 키보드 조명도 음악에 맞춰 바뀝니다." } else { "막대를 멈추고 조명을 되돌립니다." });
             }
+            SONG => self.make_song_card(),
             MUSIC_COLOR => tray_menu(self.hwnd, &(BAR_COLORS..).zip(music::COLORS).collect::<Vec<_>>()),
             _ if (BAR_COLORS..BAR_COLORS + music::COLORS.len() as i32).contains(&id) => {
                 self.model.borrow_mut().live.bars = (id - BAR_COLORS) as u8;
@@ -1850,6 +1873,8 @@ impl App {
             Some(music::State::Failed(e)) => (e.clone(), ACCENT),
         };
         theme.text(dc, Font::Small, color, (416, 290, 236, 36), &text, DT_WORDBREAK);
+        theme.text(dc, Font::Bold, FG, (416, 338, 310, 24), "노래 카드", DT_LEFT);
+        theme.text(dc, Font::Small, MUTED, (416, 364, 316, 32), "지금 노래의 제목과 앨범 그림을 사진 액자에", DT_LEFT);
         theme.text(dc, Font::Small, MUTED, (396, 404, 472, 54), "유선(USB) 연결이고 편집기가 켜져 있는 동안에만 보냅니다. 키보드는 영하의 기온을 표시하지 못해 0으로 나옵니다. AULA 프로그램과 함께 쓰면 값이 서로 바뀝니다. 날씨 제공: Open-Meteo.com", DT_WORDBREAK);
         match view {
             Ok(view) => blit(dc, &view, theme.rect(SCREEN)),

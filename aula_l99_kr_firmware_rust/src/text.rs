@@ -29,7 +29,12 @@ pub fn fill_rounded(im: &mut RgbaImage, (x, y, w, h): Area, radius: f32, color: 
 }
 
 /// 한 줄을 가운데에 쓴다. 넘치면 작은 글자, 그래도 넘치면 말줄임.
-pub fn draw_centered(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: [u8; 3]) -> Result<()> {
+pub fn draw_centered(im: &mut RgbaImage, text: &str, area: Area, color: [u8; 3]) -> Result<()> {
+    draw_line(im, text, area, color, &[14, 13, 12, 11])
+}
+
+/// `sizes`에서 들어가는 가장 큰 크기로 쓴다. 큰 것부터 적는다.
+pub fn draw_line(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: [u8; 3], sizes: &[i32]) -> Result<()> {
     let mut chars: Vec<u16> = text.chars().filter(|c| !c.is_control()).collect::<String>().encode_utf16().collect();
     if chars.is_empty() {
         return Ok(());
@@ -46,14 +51,14 @@ pub fn draw_centered(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: 
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0xff_ffff));
             let face = wide("맑은 고딕");
-            for size in [14, 13, 12, 11] {
+            for &size in sizes {
                 let font = CreateFontW(-size, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
                     CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, PCWSTR(face.as_ptr()));
                 let previous = SelectObject(dc, font.into());
                 let mut extent = SIZE::default();
                 let _ = GetTextExtentPoint32W(dc, &chars, &mut extent);
                 let fits = extent.cx <= w as i32;
-                if fits || size == 11 {
+                if fits || Some(&size) == sizes.last() {
                     let mut rect = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
                     let align = if fits { DT_CENTER } else { DT_LEFT };
                     ok = DrawTextW(dc, &mut chars, &mut rect,

@@ -1,5 +1,5 @@
 //! 프로그램 폴더의 `data`에 저장하는 설정과 사용자 아이콘.
-use crate::{glyphs, home::{Home, MENU}, keymap::Map, live::Live, theme::{Color, Theme}};
+use crate::{glyphs, home::{Home, MENU}, keymap::Map, live::Live, macros::Macro, theme::{Color, Theme}};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{ErrorKind, Write}, path::{Path, PathBuf}, time::SystemTime};
@@ -56,6 +56,8 @@ pub struct Settings {
     /// 바꾼 키. 키보드에서 읽어 올 수 없어 여기에만 있다.
     #[serde(default)]
     pub keymap: Map,
+    #[serde(default)]
+    pub macros: Vec<Macro>,
     /// 키보드에 계속 보내는 값.
     #[serde(default)]
     pub live: Live,
@@ -64,7 +66,7 @@ const VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), keys: Keys::default(), keymap: Map::new(), live: Live::default() }
+        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), keys: Keys::default(), keymap: Map::new(), macros: vec![], live: Live::default() }
     }
 }
 
@@ -142,7 +144,7 @@ pub fn import_icon(root: &Path, place: &str, source: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keymap::Bind;
+    use crate::{keymap::Bind, macros::{Play, Step}};
 
     #[test]
     fn round_trip_and_defaults() {
@@ -151,7 +153,8 @@ mod tests {
         let mut all = Settings::default();
         all.rows[10].name = "한글 \"이름\"".into();
         all.theme.accent = [1, 2, 3];
-        all.keymap = Map::from([(96, Bind::Key { mods: 64, usage: 0 }), (120, Bind::Off), (55, Bind::Media(0xe9))]);
+        all.keymap = Map::from([(96, Bind::Key { mods: 64, usage: 0 }), (120, Bind::Off), (55, Bind::Media(0xe9)), (1, Bind::Macro(0))]);
+        all.macros = vec![Macro { name: "복사".into(), steps: vec![Step { key: 6, down: true, wait: 20 }], play: Play::Toggle, times: 3 }];
         all.keys = Keys { effect: 7, color: Some([4, 5, 6]), sleep: Some(0), ..Keys::default() };
         all.home[2] = glyphs::id(0xE706, Some([1, 2, 3]));
         all.save(dir.path()).unwrap();

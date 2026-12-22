@@ -12,6 +12,7 @@ pub mod keymap;
 pub mod launch;
 pub mod layout;
 pub mod live;
+pub mod macros;
 pub mod media;
 pub mod modern;
 pub mod monitor;

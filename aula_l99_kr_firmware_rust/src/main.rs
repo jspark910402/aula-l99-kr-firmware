@@ -5,6 +5,7 @@
 //! `RefCell` 대여를 유지한 채 Win32 함수를 부르지 않는다.
 mod cropper;
 mod picker;
+mod recorder;
 mod ui;
 
 use anyhow::Result;
@@ -12,7 +13,7 @@ use image::{Rgba, RgbaImage};
 use l99::{
     cut::Cut,
     live, monitor::Load, weather::{self, SKIES},
-    deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, media::{self, Fit, Media, Slot}, modern, panel,
+    deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
 };
@@ -27,6 +28,8 @@ use windows::core::{BOOL, PCWSTR, w};
 
 const WM_EVENT: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
+/// 매크로 녹화 중에 온 키.
+const WM_RECORD: u32 = WM_APP + 3;
 const TIMER_TILE: usize = 1;
 const TIMER_PREVIEW: usize = 100;
 const TIMER_SAVE: usize = 101;
@@ -60,6 +63,7 @@ const THEME_RESET: i32 = 133;
 const PAGE_LIGHT: i32 = 134;
 const PAGE_KEYS: i32 = 135;
 const PAGE_LIVE: i32 = 136;
+const PAGE_MACRO: i32 = 137;
 const VIEW: i32 = 140;
 /// 홈 배열: 한 줄의 버튼 수, 아래 막대의 버튼.
 const COLUMN: i32 = 150;
@@ -68,6 +72,17 @@ const HIDE: i32 = 160;
 const LAYOUT_RESET: i32 = 161;
 const STATUS_ON: i32 = 170;
 const CITY: i32 = 171;
+const MACRO_NAME: i32 = 180;
+const RECORD: i32 = 181;
+const UNDO: i32 = 182;
+const ERASE: i32 = 183;
+const EXACT: i32 = 184;
+const PLAY: i32 = 185;
+const LESS: i32 = 189;
+const MORE: i32 = 190;
+const MACRO_DELETE: i32 = 191;
+const KEY_MACRO: i32 = 192;
+const SEND_MACRO: i32 = 193;
 const EFFECT: i32 = 300;
 const BRIGHTNESS: i32 = 320;
 const SPEED: i32 = 330;
@@ -82,6 +97,8 @@ const KEY_CLEAR: i32 = 374;
 const SEND_MAP: i32 = 375;
 /// 지역 목록. 첫 칸은 날씨를 받지 않는 것이다.
 const CITIES: i32 = 400;
+/// 키에 묶을 매크로 목록. 마지막 칸은 매크로 화면으로 간다.
+const MACROS: i32 = 430;
 const TRAY_OPEN: i32 = 200;
 const TRAY_EXIT: i32 = 201;
 
@@ -106,21 +123,37 @@ const HOME: &[Page] = &[Page::Home];
 const THEME: &[Page] = &[Page::Theme];
 const LIGHT: &[Page] = &[Page::Light];
 const LIVE: &[Page] = &[Page::Live];
+const MACRO: &[Page] = &[Page::Macro];
 const REMAP: &[Page] = &[Page::Keys];
 const DESIGN: &[Page] = &[Page::Deck, Page::Home, Page::Theme];
-const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::Light, Page::Keys, Page::Live];
+const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::Light, Page::Keys, Page::Macro, Page::Live];
 /// 테마 화면에서 미리 볼 키보드 화면. `VIEW + 순서`가 버튼 번호다.
 const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator", "music", "live"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 54] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 69] = [
     (PAGE_DECK, ALL, "바로가기", (-94, 20, 84, 42)),
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
     (PAGE_SCREEN, ALL, "화면", (-94, 170, 84, 42)),
     (PAGE_LIGHT, ALL, "조명", (-94, 220, 84, 42)),
     (PAGE_KEYS, ALL, "키 설정", (-94, 270, 84, 42)),
-    (PAGE_LIVE, ALL, "실시간", (-94, 320, 84, 42)),
+    (PAGE_MACRO, ALL, "매크로", (-94, 320, 84, 42)),
+    (PAGE_LIVE, ALL, "실시간", (-94, 370, 84, 42)),
+    (MACRO_NAME, MACRO, "", (426, 147, 412, 22)),
+    (RECORD, MACRO, "녹화 시작", (416, 186, 104, 34)),
+    (UNDO, MACRO, "마지막 키 지우기", (528, 186, 122, 34)),
+    (ERASE, MACRO, "비우기", (658, 186, 72, 34)),
+    (EXACT, MACRO, "간격 그대로", (738, 186, 110, 34)),
+    (PLAY, MACRO, PLAYS[0].1, (416, 330, 68, 32)),
+    (PLAY + 1, MACRO, PLAYS[1].1, (491, 330, 82, 32)),
+    (PLAY + 2, MACRO, PLAYS[2].1, (580, 330, 150, 32)),
+    (PLAY + 3, MACRO, PLAYS[3].1, (737, 330, 111, 32)),
+    (LESS, MACRO, "−", (756, 366, 42, 28)),
+    (MORE, MACRO, "+", (806, 366, 42, 28)),
+    (MACRO_DELETE, MACRO, "매크로 삭제", (396, 540, 110, 38)),
+    (SEND_MACRO, MACRO, "키 설정 적용", (728, 540, 140, 38)),
+    (KEY_MACRO, REMAP, "매크로", (540, 312, 104, 32)),
     (STATUS_ON, LIVE, "보내기", (758, 114, 90, 34)),
     (CITY, LIVE, "지역", (758, 188, 90, 34)),
     (KEY_OFF, REMAP, "사용 안 함", (652, 312, 104, 32)),
@@ -191,7 +224,7 @@ fn controls() -> Vec<(i32, &'static [Page], &'static str, Area)> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Deck, Home, Theme, Screen, Light, Keys, Live }
+enum Page { Deck, Home, Theme, Screen, Light, Keys, Macro, Live }
 
 enum Event {
     Show,
@@ -252,7 +285,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || matches!(id, STATUS_ON | CITY | PAGE_LIVE | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -315,6 +348,10 @@ struct App {
     /// 창을 닫아도 켜져 있다고 알렸는가.
     told: Cell<bool>,
     tray: Cell<bool>,
+    /// 매크로 화면에서 고른 매크로와 녹화 상태.
+    macro_at: Cell<usize>,
+    exact: Cell<bool>,
+    recording: RefCell<Option<(Recorder, recorder::Listener)>>,
     /// 보내고 있는 PC 상태와 마지막 결과.
     feed: RefCell<Option<live::Worker>>,
     report: RefCell<Option<live::Report>>,
@@ -702,6 +739,7 @@ impl App {
 
     // ── 키보드 화면 이미지 ──
     fn show_page(&self, page: Page) {
+        self.stop_recording();
         let before = self.client();
         self.page.set(page);
         if self.client() != before {
@@ -714,16 +752,31 @@ impl App {
         self.animate();
         self.update_send();
         self.update_edit();
+        if page == Page::Macro {
+            self.select_macro(self.macro_at.get());
+        }
         *self.chrome.borrow_mut() = None;
         unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
-        for id in [PAGE_DECK, PAGE_HOME, PAGE_THEME, PAGE_SCREEN, PAGE_LIGHT, PAGE_KEYS, PAGE_LIVE] {
+        for id in [PAGE_DECK, PAGE_HOME, PAGE_THEME, PAGE_SCREEN, PAGE_LIGHT, PAGE_KEYS, PAGE_MACRO, PAGE_LIVE] {
             unsafe { let _ = InvalidateRect(Some(self.control(id)), None, false); }
         }
     }
 
     fn update_send(&self) {
         let keys = self.model.borrow().keys;
+        let (at, recording) = (self.macro_at.get(), self.recording.borrow().is_some());
+        let (exists, steps, times) = self.model.borrow().macros.get(at).map_or((false, 0, false), |m| (true, m.steps.len(), m.play == Play::Times));
         let ready = [
+            (MACRO_NAME, exists),
+            (RECORD, true),
+            (UNDO, steps > 0 && !recording),
+            (ERASE, steps > 0 && !recording),
+            (EXACT, !recording),
+            (PLAY, exists), (PLAY + 1, exists), (PLAY + 2, exists), (PLAY + 3, exists),
+            (LESS, times),
+            (MORE, times),
+            (MACRO_DELETE, exists && !recording),
+            (SEND_MACRO, !recording),
             (SEND, self.media.borrow().is_some()),
             (RESTORE, !keep::slots(&self.root).is_empty()),
             (CROP, self.media_path.borrow().is_some()),
@@ -924,6 +977,127 @@ impl App {
         self.set_status("아직 키보드에는 반영되지 않았습니다. 다 고른 뒤 키 설정 적용을 눌러 주세요.");
     }
 
+    fn bind_name(&self, bind: Bind) -> String {
+        match bind {
+            Bind::Macro(i) => self.model.borrow().macros.get(i as usize).map_or("지운 매크로".into(), |m| m.title(i as usize)),
+            _ => bind.name(),
+        }
+    }
+
+    /// 고른 키에 묶을 매크로를 묻는다.
+    fn choose_macro(&self) {
+        let names: Vec<_> = self.model.borrow().macros.iter().enumerate().map(|(i, m)| m.title(i)).collect();
+        let mut items: Vec<_> = names.iter().zip(MACROS..).map(|(name, id)| (id, name.as_str())).collect();
+        items.push((MACROS + macros::MOST as i32, "매크로 만들기…"));
+        tray_menu(self.hwnd, &items);
+    }
+
+    // ── 매크로 ──
+    fn macro_area(i: usize) -> Area {
+        (36, 36 + 50 * i as i32, 312, 44)
+    }
+
+    /// 목록에서 누른 칸. 마지막 칸은 새 매크로다.
+    fn macro_hit(&self, x: i32, y: i32) -> Option<usize> {
+        if self.page.get() != Page::Macro {
+            return None;
+        }
+        let count = self.model.borrow().macros.len();
+        (0..(count + 1).min(macros::MOST)).find(|i| self.theme.borrow().contains(Self::macro_area(*i), x, y))
+    }
+
+    fn select_macro(&self, i: usize) {
+        self.macro_at.set(i);
+        let name = self.model.borrow().macros.get(i).map(|m| m.name.clone()).unwrap_or_default();
+        self.loading.set(true);
+        set_text(self.control(MACRO_NAME), &name);
+        self.loading.set(false);
+        self.macro_changed();
+    }
+
+    fn macro_changed(&self) {
+        self.update_send();
+        self.redraw(SCREEN);
+        self.redraw(CARD);
+        for id in RECORD..=MORE {
+            unsafe { let _ = InvalidateRect(Some(self.control(id)), None, false); }
+        }
+    }
+
+    fn add_macro(&self) {
+        let count = self.model.borrow().macros.len();
+        if count < macros::MOST {
+            self.model.borrow_mut().macros.push(Macro::default());
+            self.select_macro(count);
+        }
+    }
+
+    fn change_macro(&self, change: impl FnOnce(&mut Macro)) {
+        if let Some(one) = self.model.borrow_mut().macros.get_mut(self.macro_at.get()) {
+            change(one);
+        }
+        self.macro_changed();
+    }
+
+    fn record(&self) {
+        if self.stop_recording() {
+            return;
+        }
+        if self.model.borrow().macros.get(self.macro_at.get()).is_none() {
+            self.add_macro();
+        }
+        let at = self.macro_at.get();
+        let others: usize = self.model.borrow().macros.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, m)| m.steps.len()).sum();
+        match recorder::listen(self.hwnd, WM_RECORD) {
+            Ok(listener) => {
+                *self.recording.borrow_mut() = Some((Recorder::new(macros::STEPS.saturating_sub(others), self.exact.get()), listener));
+                set_text(self.control(RECORD), "녹화 끝");
+                self.set_status("녹화 중입니다. 매크로로 만들 키를 차례로 누르고, 끝나면 마우스로 녹화 끝을 누르세요. 그동안 다른 프로그램에는 입력되지 않습니다.");
+                self.macro_changed();
+            }
+            Err(e) => self.error("녹화를 시작하지 못했습니다", &e),
+        }
+    }
+
+    fn on_recorded(&self, key: u8, down: bool) {
+        let more = self.recording.borrow_mut().as_mut().is_none_or(|r| r.0.push(key, down, Instant::now()));
+        if more {
+            self.redraw(CARD);
+        } else {
+            self.stop_recording();
+            self.set_status(format!("매크로를 넣을 자리가 다 찼습니다. 모두 더해 {}단계까지 녹화할 수 있습니다.", macros::STEPS));
+        }
+    }
+
+    /// 녹화하던 중이면 끝내고 참을 돌려준다. 아무 키도 누르지 않았으면 전의 내용을 둔다.
+    fn stop_recording(&self) -> bool {
+        let Some((recorder, listener)) = self.recording.borrow_mut().take() else { return false };
+        drop(listener);
+        let steps = recorder.finish();
+        set_text(self.control(RECORD), "녹화 시작");
+        if steps.is_empty() {
+            self.set_status("누른 키가 없어 매크로를 바꾸지 않았습니다.");
+            self.macro_changed();
+        } else {
+            self.change_macro(|m| m.steps = steps);
+            self.set_status("녹화했습니다. 키 설정에서 키를 고르고 매크로를 눌러 묶은 다음, 키 설정 적용을 누르세요.");
+        }
+        true
+    }
+
+    fn delete_macro(&self) {
+        let at = self.macro_at.get();
+        {
+            let model = &mut *self.model.borrow_mut();
+            if at >= model.macros.len() {
+                return;
+            }
+            macros::remove(&mut model.macros, &mut model.keymap, at);
+        }
+        self.select_macro(at.saturating_sub(1));
+        self.set_status("매크로를 지우고, 묶었던 키는 원래대로 돌렸습니다. 키 설정 적용을 눌러야 키보드에 반영됩니다.");
+    }
+
     fn import_keys(&self) {
         match keymap::import(&keymap::aula_database()) {
             Ok((map, skipped)) => {
@@ -942,8 +1116,8 @@ impl App {
     }
 
     fn send_map(&self) {
-        let map = self.model.borrow().keymap.clone();
-        let list = map.iter().take(12).map(|(id, bind)| format!("  {} → {}", keymap::label(*id), bind.name())).collect::<Vec<_>>().join("\n");
+        let (map, recorded) = { let m = self.model.borrow(); (m.keymap.clone(), m.macros.clone()) };
+        let list = map.iter().take(12).map(|(id, bind)| format!("  {} → {}", keymap::label(*id), self.bind_name(*bind))).collect::<Vec<_>>().join("\n");
         let list = match map.len() {
             0 => "  바꾼 키 없음 (모두 원래대로)".into(),
             n if n > 12 => format!("{list}\n  … 외 {}개", n - 12),
@@ -954,7 +1128,7 @@ impl App {
         if self.busy.get() || self.message("키 설정 적용", &text, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
             return;
         }
-        self.begin("키 설정을 키보드에 보내는 중입니다…", move |_| Event::KeysSet("키", guarded(|| keyboard::set_keys(&map))));
+        self.begin("키 설정을 키보드에 보내는 중입니다…", move |_| Event::KeysSet("키", guarded(|| keyboard::set_keys(&map, &recorded))));
     }
 
     /// 설정대로 보내기를 시작하거나 멈춘다.
@@ -1170,6 +1344,18 @@ impl App {
     fn command(&self, id: i32, code: u32) {
         let slot = self.selected.get();
         match id {
+            MACRO_NAME => {
+                if code == EN_CHANGE && !self.loading.get() {
+                    let text = get_text(self.control(id));
+                    if let Some(one) = self.model.borrow_mut().macros.get_mut(self.macro_at.get()) {
+                        one.name = text;
+                    }
+                    self.redraw(SCREEN);
+                } else if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                    *self.chrome.borrow_mut() = None;
+                    self.redraw(CARD);
+                }
+            }
             NAME | TARGET => {
                 if code == EN_CHANGE && !self.loading.get() {
                     let text = get_text(self.control(id));
@@ -1223,6 +1409,28 @@ impl App {
             SEND_POWER => self.send_keys("절전·응답 속도", keyboard::set_power),
             PAGE_KEYS => self.show_page(Page::Keys),
             PAGE_LIVE => self.show_page(Page::Live),
+            PAGE_MACRO => self.show_page(Page::Macro),
+            RECORD => self.record(),
+            UNDO => self.change_macro(Macro::undo),
+            ERASE => self.change_macro(|m| m.steps.clear()),
+            EXACT => {
+                self.exact.set(!self.exact.get());
+                self.macro_changed();
+            }
+            _ if (PLAY..PLAY + PLAYS.len() as i32).contains(&id) => self.change_macro(|m| m.play = PLAYS[(id - PLAY) as usize].0),
+            LESS => self.change_macro(|m| m.times = m.times.saturating_sub(1).max(1)),
+            MORE => self.change_macro(|m| m.times = m.times.saturating_add(1)),
+            MACRO_DELETE => self.delete_macro(),
+            KEY_MACRO => self.choose_macro(),
+            _ if id == MACROS + macros::MOST as i32 => self.show_page(Page::Macro),
+            _ if (MACROS..MACROS + macros::MOST as i32).contains(&id) => {
+                let i = (id - MACROS) as u8;
+                if self.model.borrow().macros.get(i as usize).is_some_and(|m| m.steps.is_empty()) {
+                    self.set_status("이 매크로는 비어 있습니다. 매크로에서 먼저 녹화해 주세요.");
+                } else {
+                    self.bind_key(Some(Bind::Macro(i)));
+                }
+            }
             STATUS_ON => {
                 self.model.borrow_mut().live.status ^= true;
                 self.feed();
@@ -1248,7 +1456,7 @@ impl App {
                 self.keys_changed();
                 self.set_status("모두 원래대로 돌렸습니다. 키 설정 적용을 눌러야 키보드에 반영됩니다.");
             }
-            SEND_MAP => self.send_map(),
+            SEND_MAP | SEND_MACRO => self.send_map(),
             _ if (COLUMN..COLUMN + 3).contains(&id) => self.arrange(|layout| layout.columns = COLUMNS[(id - COLUMN) as usize]),
             _ if (BAR_BUTTON..BAR_BUTTON + 4).contains(&id) => self.arrange(|layout| layout.bar[(id - BAR_BUTTON) as usize] ^= true),
             HIDE => {
@@ -1356,7 +1564,7 @@ impl App {
             }
             return im;
         }
-        if self.page.get() == Page::Light {
+        if matches!(self.page.get(), Page::Light | Page::Macro) {
             fill((20, 20, 344, 504), 14, PANEL);
         } else {
             fill((20, 20, 344, 504), 18, EDGE);
@@ -1394,10 +1602,12 @@ impl App {
                 }
             }
         }
-        if self.page.get() != Page::Deck {
-            return im;
-        }
-        for (id, area) in [(NAME, (416, 178, 432, 36)), (TARGET, (416, 250, 330, 36))] {
+        let fields: &[(i32, Area)] = match self.page.get() {
+            Page::Deck => &[(NAME, (416, 178, 432, 36)), (TARGET, (416, 250, 330, 36))],
+            Page::Macro => &[(MACRO_NAME, (416, 140, 432, 36))],
+            _ => &[],
+        };
+        for &(id, area) in fields {
             fill(area, 8, if focus == self.control(id) { ACCENT } else { EDGE });
             fill((area.0 + 1, area.1 + 1, area.2 - 2, area.3 - 2), 7, FIELD);
         }
@@ -1417,6 +1627,7 @@ impl App {
             Page::Light => self.paint_light(dc),
             Page::Keys => self.paint_keys(dc),
             Page::Live => self.paint_live(dc),
+            Page::Macro => self.paint_macro(dc),
         }
         let theme = self.theme.borrow();
         theme.text(dc, Font::Body, FG, self.below(STATUS), &self.status.borrow(), DT_WORDBREAK);
@@ -1495,15 +1706,62 @@ impl App {
             theme.text(dc, Font::Small, color, (x - 4, y, w + 8, h), &text, DT_CENTER);
         }
         let id = self.key.get();
-        let now = map.get(&id).map_or("원래 기능".into(), |b| b.name());
-        theme.text(dc, Font::Bold, FG, (20, 306, 620, 24), &format!("{}  →  {now}", keymap::label(id)), DT_LEFT);
-        theme.text(dc, Font::Body, MUTED, (20, 330, 620, 20), "② 아래 전체 키보드에서 새 기능을 누르세요.", DT_LEFT);
+        let now = map.get(&id).map_or("원래 기능".into(), |b| match b {
+            Bind::Macro(i) => self.model.borrow().macros.get(*i as usize).map_or(b.name(), |m| format!("매크로 · {}", m.title(*i as usize))),
+            _ => b.name(),
+        });
+        theme.text(dc, Font::Bold, FG, (20, 306, 510, 24), &format!("{}  →  {now}", keymap::label(id)), DT_LEFT);
+        theme.text(dc, Font::Body, MUTED, (20, 330, 510, 20), "② 아래 전체 키보드에서 새 기능을 누르세요.", DT_LEFT);
         for spot in keymap::board() {
             let (x, y, w, h) = Self::spot_area(&spot);
             let color = if self.key_bind() == Some(spot.bind) { [30, 26, 10] } else { FG };
             theme.text(dc, Font::Small, color, (x - 2, y, w + 4, h), spot.label(), DT_CENTER);
         }
         theme.text(dc, Font::Small, MUTED, (20, 666, 350, 62), "키보드의 현재 키 설정은 읽어 올 수 없습니다. 적용하면 이 화면의 내용으로 모두 바뀌고, AULA 프로그램을 켜면 그쪽 설정으로 다시 바뀔 수 있습니다.", DT_WORDBREAK);
+    }
+
+    fn paint_macro(&self, dc: HDC) {
+        let model = self.model.borrow().clone();
+        let theme = self.theme.borrow();
+        let at = self.macro_at.get();
+        theme.text(dc, Font::Title, FG, (396, 22, 472, 36), "매크로", DT_LEFT);
+        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "차례로 누른 키를 녹화해 키 하나로 다시 입력합니다.", DT_LEFT);
+        let small = |macros: &Macro, i: usize| {
+            let keys: Vec<_> = model.keymap.iter().filter(|(_, b)| **b == Bind::Macro(i as u8)).map(|(id, _)| keymap::label(*id)).collect();
+            if macros.steps.is_empty() { "비어 있음".into() } else if keys.is_empty() { "묶은 키 없음".into() } else { keys.join(", ") }
+        };
+        for i in 0..(model.macros.len() + 1).min(macros::MOST) {
+            let (x, y, w, h) = Self::macro_area(i);
+            let one = model.macros.get(i);
+            let look = Look { text: if one.is_none() { "+  새 매크로".into() } else { String::new() }, back: PANEL, primary: false, selected: one.is_some() && i == at, check: None, pressed: false, disabled: false, focused: false };
+            theme.button(dc, theme.rect((x, y, w, h)), &look);
+            if let Some(one) = one {
+                theme.text(dc, Font::Body, if i == at { ACCENT } else { FG }, (x + 14, y, 168, h), &one.title(i), DT_LEFT);
+                theme.text(dc, Font::Small, MUTED, (x + 182, y, w - 196, h), &small(one, i), DT_RIGHT);
+            }
+        }
+        theme.text(dc, Font::Small, MUTED, (416, 116, 432, 20), "이름", DT_LEFT);
+        let recording = self.recording.borrow();
+        let empty = Macro::default();
+        let one = model.macros.get(at).unwrap_or(&empty);
+        let steps = recording.as_ref().map_or(&one.steps[..], |r| r.0.steps());
+        let length: u64 = steps.iter().map(|s| s.wait as u64).sum();
+        let head = match (recording.is_some(), steps.len()) {
+            (true, n) => format!("● 녹화 중 · {n}단계"),
+            (false, 0) => "녹화한 키가 없습니다".into(),
+            (false, n) => format!("{n}단계 · {:.1}초", length as f64 / 1000.0),
+        };
+        theme.text(dc, Font::Small, if recording.is_some() { ACCENT } else { MUTED }, (416, 226, 432, 20), &head, DT_LEFT);
+        // 길면 마지막에 누른 쪽을 보여 준다.
+        let text = macros::text(steps);
+        let cut = text.chars().count().saturating_sub(150);
+        let text = if cut > 0 { format!("… {}", text.chars().skip(cut).collect::<String>()) } else { text };
+        theme.text(dc, Font::Small, FG, (416, 248, 432, 56), &text, DT_WORDBREAK);
+        theme.text(dc, Font::Small, MUTED, (416, 308, 432, 20), "키를 눌렀을 때", DT_LEFT);
+        if one.play == Play::Times {
+            theme.text(dc, Font::Small, FG, (600, 370, 148, 20), &format!("{}번 반복", one.times), DT_RIGHT);
+        }
+        theme.text(dc, Font::Small, MUTED, (396, 408, 472, 40), "녹화한 뒤 키 설정에서 바꿀 키를 고르고 매크로를 누르면 묶입니다. 키보드에 저장되므로 편집기를 꺼도 됩니다. 비밀번호는 녹화하지 마세요.", DT_WORDBREAK);
     }
 
     fn paint_live(&self, dc: HDC) {
@@ -1612,7 +1870,7 @@ impl App {
         let look = Look {
             text: get_text(item.hwndItem),
             back: if on_panel(id) { PANEL } else { BG },
-            primary: matches!(id, APPLY | SEND | SEND_LIGHT | SEND_MAP),
+            primary: matches!(id, APPLY | SEND | SEND_LIGHT | SEND_MAP | SEND_MACRO),
             selected: match id {
                 PAGE_DECK => self.page.get() == Page::Deck,
                 PAGE_HOME => self.page.get() == Page::Home,
@@ -1621,6 +1879,10 @@ impl App {
                 PAGE_LIGHT => self.page.get() == Page::Light,
                 PAGE_KEYS => self.page.get() == Page::Keys,
                 PAGE_LIVE => self.page.get() == Page::Live,
+                PAGE_MACRO => self.page.get() == Page::Macro,
+                RECORD => self.recording.borrow().is_some(),
+                EXACT => self.exact.get(),
+                _ if (PLAY..PLAY + PLAYS.len() as i32).contains(&id) => self.model.borrow().macros.get(self.macro_at.get()).is_some_and(|m| m.play == PLAYS[(id - PLAY) as usize].0),
                 STATUS_ON => self.model.borrow().live.status,
                 EFFECT..SEND_LIGHT => self.key_selected(id),
                 _ if (COLUMN..COLUMN + 3).contains(&id) => self.model.borrow().layout.columns == COLUMNS[(id - COLUMN) as usize],
@@ -1667,6 +1929,12 @@ impl App {
                 WM_RBUTTONUP => tray_menu(self.hwnd, &[(TRAY_OPEN, "열기"), (TRAY_EXIT, "끝내기")]),
                 _ => {}
             },
+            WM_RECORD => self.on_recorded(wparam.0 as u8, lparam.0 != 0),
+            // 다른 창으로 넘어가면 그 창에 입력할 수 있게 녹화를 끝낸다.
+            WM_ACTIVATE if wparam.0 & 0xffff == 0 => {
+                self.stop_recording();
+                return None;
+            }
             WM_COMMAND => self.command((wparam.0 & 0xffff) as i32, (wparam.0 >> 16) as u32),
             WM_TIMER if wparam.0 == TIMER_PREVIEW => {
                 if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
@@ -1711,6 +1979,11 @@ impl App {
                     self.set_theme(theme);
                     return Some(LRESULT(0));
                 }
+                if let Some(i) = self.macro_hit(x, y) {
+                    self.stop_recording();
+                    if i < self.model.borrow().macros.len() { self.select_macro(i) } else { self.add_macro() }
+                    return Some(LRESULT(0));
+                }
                 if let Some(i) = self.hidden_at(x, y) {
                     self.arrange(|layout| layout.order.push(i));
                     if self.model.borrow().layout.order.contains(&i) {
@@ -1743,7 +2016,7 @@ impl App {
                     let _ = GetCursorPos(&mut p);
                     let _ = ScreenToClient(self.hwnd, &mut p);
                 }
-                if HWND(wparam.0 as _) != self.hwnd || self.slot_at(p.x, p.y).or_else(|| self.menu_at(p.x, p.y)).or_else(|| self.hidden_at(p.x, p.y)).is_none() {
+                if HWND(wparam.0 as _) != self.hwnd || self.slot_at(p.x, p.y).or_else(|| self.menu_at(p.x, p.y)).or_else(|| self.hidden_at(p.x, p.y)).or_else(|| self.macro_hit(p.x, p.y)).is_none() {
                     return None;
                 }
                 unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
@@ -1755,7 +2028,7 @@ impl App {
                         self.open_media(path);
                         return Some(LRESULT(0));
                     }
-                    if matches!(self.page.get(), Page::Home | Page::Theme | Page::Light | Page::Keys | Page::Live) {
+                    if matches!(self.page.get(), Page::Home | Page::Theme | Page::Light | Page::Keys | Page::Macro | Page::Live) {
                         return Some(LRESULT(0));
                     }
                     self.set_target(self.slot_at(p.x, p.y).unwrap_or(self.selected.get()), &path);
@@ -1838,7 +2111,7 @@ fn run() -> Result<()> {
 
         let mut controls = vec![];
         for (id, _, text, _) in self::controls() {
-            let edit = id == NAME || id == TARGET;
+            let edit = matches!(id, NAME | TARGET | MACRO_NAME);
             let kind = if edit { ES_AUTOHSCROLL } else { BS_OWNERDRAW };
             let text = wide(text);
             let control = CreateWindowExW(WINDOW_EX_STYLE(0), if edit { w!("EDIT") } else { w!("BUTTON") }, PCWSTR(text.as_ptr()),
@@ -1880,6 +2153,9 @@ fn run() -> Result<()> {
             autostart: Cell::new(desktop::starts_with_windows()),
             told: Cell::new(false),
             tray: Cell::new(false),
+            macro_at: Cell::new(0),
+            exact: Cell::new(true),
+            recording: RefCell::new(None),
             feed: RefCell::new(None),
             report: RefCell::new(None),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -1887,7 +2163,7 @@ fn run() -> Result<()> {
         APP.with(|cell| { let _ = cell.set(app); });
         APP.with(|cell| {
             let app = cell.get().unwrap();
-            for (id, cue) in [(NAME, w!("키보드에 표시할 이름")), (TARGET, w!("파일 경로 또는 https:// 주소"))] {
+            for (id, cue) in [(NAME, w!("키보드에 표시할 이름")), (TARGET, w!("파일 경로 또는 https:// 주소")), (MACRO_NAME, w!("매크로 이름"))] {
                 SendMessageW(app.control(id), EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.0 as isize)));
             }
             app.relayout();
@@ -1919,7 +2195,7 @@ fn run() -> Result<()> {
                         app.select_menu(order[(at + by) % order.len()]);
                     };
                     match key {
-                        _ if matches!(page, Page::Screen | Page::Light | Page::Keys | Page::Live) => return false,
+                        _ if matches!(page, Page::Screen | Page::Light | Page::Keys | Page::Macro | Page::Live) => return false,
                         _ if page == Page::Theme => return false,
                         VK_NEXT if page == Page::Home => turn(1),
                         VK_PRIOR if page == Page::Home => turn(app.model.borrow().layout.order.len() - 1),

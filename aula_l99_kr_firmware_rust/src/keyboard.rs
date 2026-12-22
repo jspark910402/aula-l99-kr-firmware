@@ -1,6 +1,6 @@
 //! 시간, 조명, 절전·응답 속도, 키 설정을 키보드에 보낸다. 화면이 아니라 키보드 본체의 USB HID 채널을 쓰며, 유선 연결만 지원한다.
 //! 형식은 gavindi/Aula_L99_Linux(GPL-2.0)의 분석을 따른다.
-use crate::{keymap::{self, Map}, monitor::Load, settings::Keys, weather::Weather, wide};
+use crate::{keymap::{self, Map}, macros::{self, Macro}, monitor::Load, settings::Keys, weather::Weather, wide};
 use anyhow::{Context, Result, bail, ensure};
 use std::{sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread::sleep, time::Duration};
 use windows::Win32::{
@@ -16,6 +16,8 @@ const SET_TIME: u8 = 0x28;
 const SET_LIGHT: u8 = 0x13;
 const SET_POWER: u8 = 0x17;
 const SET_KEYS: u8 = 0x11;
+const BEGIN_MACROS: u8 = 0x19;
+const SET_MACROS: u8 = 0x15;
 const COMMIT: u8 = 0x02;
 const END: u8 = 0xf0;
 
@@ -162,14 +164,21 @@ fn send(request: [u8; PACKET], blocks: &[[u8; PACKET]]) -> Result<()> {
         return Ok(());
     }
     let keyboard = Keyboard::open()?;
-    keyboard.command(command(BEGIN, 0))?;
-    keyboard.command(request)?;
-    const FAILED: &str = "키보드에 값을 보내지 못했습니다.";
-    let (last, rest) = blocks.split_last().context(FAILED)?;
-    ensure!(rest.iter().all(|block| keyboard.write(block)), FAILED);
-    keyboard.exchange(last).context(FAILED)?;
-    keyboard.command(command(COMMIT, 0))?;
+    keyboard.put(&[command(BEGIN, 0), request], blocks)?;
     keyboard.command(command(END, 0))
+}
+
+impl Keyboard {
+    fn put(&self, requests: &[[u8; PACKET]], blocks: &[[u8; PACKET]]) -> Result<()> {
+        for request in requests {
+            self.command(*request)?;
+        }
+        const FAILED: &str = "키보드에 값을 보내지 못했습니다.";
+        let (last, rest) = blocks.split_last().context(FAILED)?;
+        ensure!(rest.iter().all(|block| self.write(block)), FAILED);
+        self.exchange(last).context(FAILED)?;
+        self.command(command(COMMIT, 0))
+    }
 }
 
 pub fn sync_time() -> Result<()> {
@@ -195,10 +204,22 @@ pub fn set_power(keys: &Keys) -> Result<()> {
     send(power_command(), &[power_block(keys)?])
 }
 
-/// 표 전체를 덮어쓴다. 목록에 없는 키는 원래 기능으로 돌아간다.
-pub fn set_keys(map: &Map) -> Result<()> {
-    let blocks = keymap::table(map)?;
-    send(command(SET_KEYS, blocks.len() as u8), &blocks)
+/// 표 전체를 덮어쓴다. 목록에 없는 키는 원래 기능으로 돌아간다. 매크로가 있으면 먼저 넣는다.
+pub fn set_keys(map: &Map, macros: &[Macro]) -> Result<()> {
+    let keys = keymap::table(map, macros)?;
+    if macros.iter().all(|m| m.steps.is_empty()) {
+        return send(command(SET_KEYS, keys.len() as u8), &keys);
+    }
+    let recorded = macros::table(macros)?;
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    if offline() {
+        return Ok(());
+    }
+    // 제조사 프로그램과 같은 순서다. 끝맺음은 키 표까지 보낸 뒤 한 번만 한다.
+    let keyboard = Keyboard::open()?;
+    keyboard.put(&[command(BEGIN, 0), command(BEGIN_MACROS, 0), command(SET_MACROS, recorded.len() as u8)], &recorded)?;
+    keyboard.put(&[command(BEGIN, 0), command(SET_KEYS, keys.len() as u8)], &keys)?;
+    keyboard.command(command(END, 0))
 }
 
 #[cfg(test)]

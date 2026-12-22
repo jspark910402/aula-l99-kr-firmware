@@ -1,6 +1,7 @@
 //! 키 변경. 키보드는 전체 표만 받고 되돌려 주지 않으므로, 바꾼 키를 설정 파일에 기억했다가 늘 전부 보낸다.
 //!
 //! 값의 형식은 gavindi/Aula_L99_Linux(GPL-2.0)의 분석과 제조사 프로그램의 동작을 대조해 확인했다.
+use crate::macros::Macro;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ffi::{CString, c_char, c_int, c_void}, path::{Path, PathBuf}, ptr::null_mut};
@@ -13,6 +14,8 @@ pub enum Bind {
     /// 조합 키(왼쪽 Ctrl부터 오른쪽 Win까지 한 비트씩)와 일반 키. 조합 키 하나만이면 `usage`는 0이다.
     Key { mods: u8, usage: u8 },
     Media(u16),
+    /// 설정의 몇 번째 매크로인가.
+    Macro(u8),
 }
 
 /// 키 번호별로 바꾼 내용. 없는 키는 원래 기능이다.
@@ -208,6 +211,7 @@ impl Bind {
         match self {
             Self::Off => "사용 안 함".into(),
             Self::Media(code) => format!("미디어 {code:#x}"),
+            Self::Macro(i) => format!("매크로 {}", i + 1),
             Self::Key { mods, usage } => {
                 let mut parts: Vec<_> = MODS.iter().enumerate().filter(|(i, _)| mods >> i & 1 != 0).map(|(_, n)| n.to_string()).collect();
                 if usage != 0 {
@@ -228,11 +232,12 @@ impl Bind {
             Self::Off => "×".into(),
             Self::Key { mods, usage: 0 } if mods.is_power_of_two() => MODS[mods.trailing_zeros() as usize].into(),
             Self::Media(0xcd) => "재생".into(),
+            Self::Macro(i) => format!("M{}", i + 1),
             _ => self.name(),
         }
     }
 
-    fn entry(self) -> Result<[u8; 4]> {
+    fn entry(self, macros: &[Macro]) -> Result<[u8; 4]> {
         const BAD: &str = "보낼 수 없는 키 설정이 있습니다.";
         Ok(match self {
             Self::Off => [5, 3, 0, 0],
@@ -244,6 +249,7 @@ impl Bind {
                 ensure!(TARGETS.iter().any(|t| t.1 == self), BAD);
                 [3, code as u8, (code >> 8) as u8, 0]
             }
+            Self::Macro(i) => macros.get(i as usize).filter(|m| !m.steps.is_empty()).context("키에 묶은 매크로가 비어 있습니다. 먼저 녹화해 주세요.")?.entry(i),
         })
     }
 }
@@ -253,12 +259,12 @@ pub fn label(id: u8) -> &'static str {
 }
 
 /// 키보드에 보낼 전체 표. 키 번호 × 4 자리에 네 바이트씩이고, 0은 원래 기능이다.
-pub fn table(map: &Map) -> Result<[[u8; 64]; 9]> {
+pub fn table(map: &Map, macros: &[Macro]) -> Result<[[u8; 64]; 9]> {
     let mut all = [0; 64 * 9];
     for (id, bind) in map {
         ensure!(KEYS.iter().any(|k| k.id == *id), "이 키보드에 없는 키가 설정에 있습니다.");
         let at = *id as usize * 4;
-        all[at..at + 4].copy_from_slice(&bind.entry()?);
+        all[at..at + 4].copy_from_slice(&bind.entry(macros)?);
     }
     all[64 * 9 - 2..].copy_from_slice(&[0xaa, 0x55]);
     Ok(std::array::from_fn(|i| all[i * 64..][..64].try_into().unwrap()))
@@ -313,7 +319,7 @@ fn convert([hid, kind, value, mods, _]: [i32; 5]) -> Option<(u8, Bind)> {
         6 => Bind::Media(*MEDIA.get(usize::try_from(value - 1).ok()?)?),
         _ => return None,
     };
-    bind.entry().ok()?;
+    bind.entry(&[]).ok()?;
     Some((id, bind))
 }
 
@@ -340,7 +346,7 @@ mod tests {
     #[test]
     fn table_matches_reference() {
         // 분석 자료의 기록: Pause 끄기는 460번, Caps Lock → Esc와 음량 +는 220번 자리.
-        let flat = |map: &Map| table(map).unwrap().concat();
+        let flat = |map: &Map| table(map, &[]).unwrap().concat();
         let one = |id, bind| flat(&Map::from([(id, bind)]));
         assert_eq!(one(0x73, Bind::Off)[460..464], [5, 3, 0, 0]);
         assert_eq!(one(0x37, Bind::Key { mods: 0, usage: 0x29 })[220..224], [2, 0, 0x29, 0]);
@@ -357,13 +363,13 @@ mod tests {
     fn every_target_can_be_sent_and_bad_ones_cannot() {
         let all: Vec<_> = TARGETS.iter().collect();
         for (i, (name, bind)) in all.iter().enumerate() {
-            assert!(bind.entry().is_ok(), "{name}");
+            assert!(bind.entry(&[]).is_ok(), "{name}");
             assert!(all[i + 1..].iter().all(|t| t.1 != *bind && t.0 != *name), "{name}");
         }
-        for bind in [Bind::Key { mods: 0, usage: 0 }, Bind::Key { mods: 0, usage: 0xe6 }, Bind::Media(1)] {
-            assert!(table(&Map::from([(FN, bind)])).is_err());
+        for bind in [Bind::Key { mods: 0, usage: 0 }, Bind::Key { mods: 0, usage: 0xe6 }, Bind::Media(1), Bind::Macro(0)] {
+            assert!(table(&Map::from([(FN, bind)]), &[]).is_err());
         }
-        assert!(table(&Map::from([(0, Bind::Off)])).is_err());
+        assert!(table(&Map::from([(0, Bind::Off)]), &[]).is_err());
         // 전체 키보드에는 모든 기능이 한 번씩 있고 서로 겹치지 않는다.
         let board = board();
         assert_eq!(board.len(), all.len());

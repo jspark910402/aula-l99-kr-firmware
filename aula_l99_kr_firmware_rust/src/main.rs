@@ -136,8 +136,8 @@ const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator",
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
 const CONTROLS: [(i32, &[Page], &str, Area); 72] = [
-    (PAGE_DECK, ALL, "바로가기", (-94, 20, 84, 42)),
-    (PAGE_HOME, ALL, "홈 메뉴", (-94, 70, 84, 42)),
+    (PAGE_HOME, ALL, "홈 메뉴", (-94, 20, 84, 42)),
+    (PAGE_DECK, ALL, "바로가기", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
     (PAGE_SCREEN, ALL, "화면", (-94, 170, 84, 42)),
     (PAGE_LIGHT, ALL, "조명", (-94, 220, 84, 42)),
@@ -517,6 +517,16 @@ impl App {
         }
         let hidden = self.model.borrow().layout.hidden();
         hidden.iter().enumerate().find(|(n, _)| self.theme.borrow().contains(Self::hidden_area(*n), x, y)).map(|(_, menu)| *menu)
+    }
+
+    /// 미리보기 아래 막대에서 누른 버튼.
+    fn bar_at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.page.get() != Page::Home {
+            return None;
+        }
+        let places = self.model.borrow().layout.bar_places();
+        let area = |(x, y, w, h): home::Place| (SCREEN.0 + x as i32, SCREEN.1 + y as i32, w as i32, h as i32);
+        places.into_iter().find(|(_, place)| self.theme.borrow().contains(area(*place), x, y)).map(|(i, _)| i)
     }
 
     fn set_theme(&self, theme: palette::Theme) {
@@ -2072,6 +2082,11 @@ impl App {
                     if i < self.model.borrow().macros.len() { self.select_macro(i) } else { self.add_macro() }
                     return Some(LRESULT(0));
                 }
+                if let Some(i) = self.bar_at(x, y) {
+                    self.arrange(|layout| layout.bar[i] = false);
+                    self.set_status(format!("아래 막대에서 {} 버튼을 뺐습니다. 다시 넣으려면 오른쪽에서 켜세요. 다 고른 뒤 키보드에 적용을 누르세요.", BAR[i]));
+                    return Some(LRESULT(0));
+                }
                 if let Some(i) = self.hidden_at(x, y) {
                     self.arrange(|layout| layout.order.push(i));
                     if self.model.borrow().layout.order.contains(&i) {
@@ -2104,7 +2119,7 @@ impl App {
                     let _ = GetCursorPos(&mut p);
                     let _ = ScreenToClient(self.hwnd, &mut p);
                 }
-                if HWND(wparam.0 as _) != self.hwnd || self.slot_at(p.x, p.y).or_else(|| self.menu_at(p.x, p.y)).or_else(|| self.hidden_at(p.x, p.y)).or_else(|| self.macro_hit(p.x, p.y)).is_none() {
+                if HWND(wparam.0 as _) != self.hwnd || self.slot_at(p.x, p.y).or_else(|| self.menu_at(p.x, p.y)).or_else(|| self.bar_at(p.x, p.y)).or_else(|| self.hidden_at(p.x, p.y)).or_else(|| self.macro_hit(p.x, p.y)).is_none() {
                     return None;
                 }
                 unsafe { SetCursor(LoadCursorW(None, IDC_HAND).ok()) };
@@ -2218,7 +2233,7 @@ fn run() -> Result<()> {
             menu: Cell::new(0),
             dragging: Cell::new(false),
             home: RefCell::new(None),
-            page: Cell::new(Page::Deck),
+            page: Cell::new(Page::Home),
             view: Cell::new(0),
             key: Cell::new(keymap::FN),
             media_path: RefCell::new(None),
@@ -2260,7 +2275,7 @@ fn run() -> Result<()> {
             app.relayout();
             app.refresh_all();
             app.select(0);
-            app.show_page(Page::Deck);
+            app.show_page(Page::Home);
             app.add_tray();
             app.set_status(READY);
             app.connect();

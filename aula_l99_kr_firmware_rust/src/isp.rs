@@ -23,8 +23,10 @@ const CONTROLLERS: [u32; 2] = [0x1971_168A, 0x1971_168B];
 const FLASH: u32 = 0x00EF_AA21;
 const PAGE: usize = 2048;
 const BLOCK: usize = 0x2_0000;
-/// 이 프로그램이 바꾸는 부분은 모두 이 앞에 있다. 이 뒤에는 절대 기록하지 않는다.
+/// 이 프로그램이 제조사 원본에서 바꾸는 부분은 모두 이 앞에 있다.
 const OURS: usize = BASE + CAPACITY;
+/// `OURS` 뒤가 원본과 이보다 많이 다르면 L99가 아닐 수 있어 먼저 묻는다.
+const MANY: usize = 16 << 20;
 
 struct Isp<C>(C);
 
@@ -133,50 +135,59 @@ pub enum Outcome {
     /// 새로 기록한 바이트 수.
     Written(usize),
     AlreadySame,
+    /// 넣어야 할 바이트 수가 너무 많아 아무것도 바꾸지 않았다.
+    VeryDifferent(usize),
 }
 
-/// 키보드의 `image` 앞부분(`OURS`까지)에서 다른 블록을 찾는다. 여덟 개씩 묶어 보고, 다른 묶음만 하나씩 본다.
-fn changed<C: Channel>(isp: &mut Isp<C>, image: &[u8], progress: &mut dyn FnMut(f64)) -> Result<Vec<Range<usize>>> {
+/// `area`에서 키보드의 내용이 `image`와 다른 블록을 찾는다. 여덟 개씩 묶어 보고, 다른 묶음만 하나씩 본다.
+/// `area`가 블록 중간에서 시작하면 그 뒤만 비교하고, 다르면 블록 전체를 돌려준다.
+fn changed<C: Channel>(isp: &mut Isp<C>, image: &[u8], area: Range<usize>, progress: &mut dyn FnMut(f64)) -> Result<Vec<Range<usize>>> {
     const GROUP: usize = 8 * BLOCK;
+    let mut same = |start: usize, len: usize| {
+        let part = start.max(area.start)..(start + len).min(area.end);
+        isp.holds(part.clone(), crc(&image[part]), &mut |_| {})
+    };
     let mut found: Vec<Range<usize>> = vec![];
-    for start in (0..OURS).step_by(GROUP) {
-        let group = start..(start + GROUP).min(OURS);
-        if !isp.holds(group.clone(), crc(&image[group.clone()]), &mut |_| {})? {
-            for at in group.clone().step_by(BLOCK) {
-                let block = at..at + BLOCK;
-                if isp.holds(block.clone(), crc(&image[block.clone()]), &mut |_| {})? {
+    for group in (area.start / BLOCK * BLOCK..area.end).step_by(GROUP) {
+        if !same(group, GROUP)? {
+            for at in (group..area.end.min(group + GROUP)).step_by(BLOCK) {
+                if same(at, BLOCK)? {
                     continue;
                 }
+                let end = (at + BLOCK).min(area.end);
                 match found.last_mut() {
-                    Some(last) if last.end == at => last.end = block.end,
-                    _ => found.push(block),
+                    Some(last) if last.end == at => last.end = end,
+                    _ => found.push(at..end),
                 }
             }
         }
-        progress(group.end as f64 / OURS as f64);
+        progress(((group + GROUP).min(area.end) - area.start) as f64 / area.len() as f64);
     }
     Ok(found)
 }
 
 /// 키보드의 내용을 `image`와 같게 만든다. 사용자의 사진·GIF(`MEDIA`)는 읽지도 쓰지도 않는다.
-fn update<C: Channel>(isp: &mut Isp<C>, image: &[u8], progress: Progress) -> Result<Outcome> {
-    let places = changed(isp, image, &mut |x| progress("바뀐 부분 찾는 중", x * 20.0))?;
+///
+/// 하나 예외로 `MEDIA`의 끝은 블록 중간이다. 다른 프로그램으로 아주 긴 GIF를 넣어 그 블록의 화면
+/// 데이터까지 덮였으면, 블록을 통째로 되돌리면서 GIF의 끝 64KB도 지워진다.
+fn update<C: Channel>(isp: &mut Isp<C>, image: &[u8], force: bool, progress: Progress) -> Result<Outcome> {
+    let mut places = changed(isp, image, 0..OURS, &mut |x| progress("바뀐 부분 찾는 중", x * 20.0))?;
+    let next = OURS..OURS + BLOCK;
+    let next_crc = crc(&image[next.clone()]);
+    // 버튼과 메뉴 그림만 바뀌었으면 나머지는 바로 뒤 블록만 보고 빨리 끝낸다.
+    let pictures_only = places.first().is_some_and(|p| p.start >= BASE) && isp.holds(next.clone(), next_crc, &mut |_| {})?;
+    if !pictures_only {
+        let mut rest = changed(isp, image, OURS..MEDIA.start, &mut |x| progress("나머지 화면 확인 중", 20.0 + x * 9.0))?;
+        rest.extend(changed(isp, image, MEDIA.end..image.len(), &mut |x| progress("나머지 화면 확인 중", 29.0 + x * 6.0))?);
+        let many = rest.iter().map(Range::len).sum::<usize>() > MANY;
+        places.extend(rest);
+        if many && !force {
+            return Ok(Outcome::VeryDifferent(places.iter().map(Range::len).sum()));
+        }
+    }
     if places.is_empty() {
         progress("바뀐 부분 없음", 100.0);
         return Ok(Outcome::AlreadySame);
-    }
-    // 버튼과 메뉴 그림만 바뀌었으면 바로 뒤 블록만 본다. 화면 구성까지 바꿀 때는 기록하지 않을
-    // 나머지도 이 화면과 짝이 맞아야 한다.
-    let next = OURS..OURS + BLOCK;
-    let rest = if places[0].start >= BASE { vec![next.clone()] } else { vec![OURS..MEDIA.start, MEDIA.end..image.len()] };
-    let total: usize = rest.iter().map(Range::len).sum();
-    let mut seen = 0;
-    for range in rest {
-        let same = isp.holds(range.clone(), crc(&image[range.clone()]), &mut |x| {
-            progress("나머지 화면 확인 중", 20.0 + (seen as f64 + x * range.len() as f64) / total as f64 * 15.0);
-        })?;
-        ensure!(same, "키보드에 든 화면이 이 프로그램이 넣은 것과 달라서 아무것도 바꾸지 않았습니다. 처음 한 번은 업데이터로 전체 적용을 해 주세요.");
-        seen += range.len();
     }
 
     let bytes = places.iter().map(Range::len).sum();
@@ -188,21 +199,24 @@ fn update<C: Channel>(isp: &mut Isp<C>, image: &[u8], progress: Progress) -> Res
             })?;
             written += place.len();
         }
-        let next_same = isp.holds(next.clone(), crc(&image[next.clone()]), &mut |_| {})?;
-        let same = isp.holds(0..OURS, crc(&image[..OURS]), &mut |x| progress("넣은 내용 확인 중", 80.0 + x * 20.0))?;
-        ensure!(next_same && same, "넣은 뒤 다시 확인하니 내용이 다릅니다.");
+        let mut same = isp.holds(next.clone(), next_crc, &mut |_| {})?;
+        for place in places.iter().filter(|p| p.start >= OURS) {
+            same &= isp.holds(place.clone(), crc(&image[place.clone()]), &mut |_| {})?;
+        }
+        same &= isp.holds(0..OURS, crc(&image[..OURS]), &mut |x| progress("넣은 내용 확인 중", 80.0 + x * 20.0))?;
+        ensure!(same, "넣은 뒤 다시 확인하니 내용이 다릅니다.");
         Ok(())
     };
-    write().context("화면을 바꾸던 중 멈췄습니다. 키보드를 껐다 켜고 화면을 끈 뒤 다시 적용하면 남은 부분을 채웁니다. 그래도 안 되면 업데이터로 전체 적용을 해 주세요.\n\n원인")?;
+    write().context("화면을 바꾸던 중 멈췄습니다. 키보드를 껐다 켜고 화면을 끈 뒤 다시 적용하면 남은 부분을 채웁니다. 그래도 안 되면 업데이터로 복구해 주세요.\n\n원인")?;
     progress("넣은 내용 확인 중", 100.0);
     Ok(Outcome::Written(bytes))
 }
 
-/// 연결된 키보드를 지금 설정과 같게 만든다.
-pub fn apply(root: &Path, theme: &Theme, pictures: &[RgbaImage], progress: Progress) -> Result<Outcome> {
+/// 연결된 키보드를 지금 설정과 같게 만든다. `force`면 많이 달라도 묻지 않고 넣는다.
+pub fn apply(root: &Path, theme: &Theme, pictures: &[RgbaImage], force: bool, progress: Progress) -> Result<Outcome> {
     let port = Port::find()?; // 화면 파일을 만드는 동안 기다리게 하지 않고 연결부터 본다.
     let image = layout::compose(root, theme, pictures)?;
-    update(&mut Isp::open(port)?, &image, progress)
+    update(&mut Isp::open(port)?, &image, force, progress)
 }
 
 #[cfg(test)]
@@ -210,7 +224,7 @@ mod tests {
     use super::*;
     use std::sync::LazyLock;
 
-    const END: usize = MEDIA.end + 5 * PAGE + 4;
+    const END: usize = MEDIA.end + 3 * BLOCK + 5 * PAGE + 4;
 
     /// 업데이터를 분석한 규칙대로 답하는 키보드. 답은 조각내서 보낸다.
     struct Keyboard { flash: Vec<u8>, out: Vec<u8>, sent: Vec<Vec<u8>>, controller: u32, flash_ids: [u32; 2], refuse_page: Option<usize>, spoil: Option<usize> }
@@ -280,8 +294,8 @@ mod tests {
     fn run(keyboard: Keyboard) -> (Result<Outcome>, Keyboard) {
         let mut isp = Isp::open(keyboard).unwrap();
         let mut last = 0.0;
-        let result = update(&mut isp, &IMAGE, &mut |_, p| { assert!(p >= last && p <= 100.0, "{last} {p}"); last = p; });
-        assert!(result.is_err() || last == 100.0);
+        let result = update(&mut isp, &IMAGE, false, &mut |_, p| { assert!(p >= last && p <= 100.0, "{last} {p}"); last = p; });
+        assert!(last == 100.0 || matches!(result, Err(_) | Ok(Outcome::VeryDifferent(_))));
         (result, isp.0)
     }
 
@@ -303,12 +317,31 @@ mod tests {
     }
 
     #[test]
-    fn another_screen_is_left_alone() {
-        // 화면 구성을 바꿔야 하는데 기록하지 않는 곳이 다르거나, 그림 바로 뒤가 다르다.
-        for differs in [[0, OURS + 3 * BLOCK], [0, END - 1], [BASE, OURS]] {
-            let (result, after) = run(keyboard(&differs));
-            assert!(result.is_err() && after.pages().is_empty(), "{differs:x?}");
+    fn the_rest_of_the_screen_is_filled_in() {
+        // 새 키보드처럼 앞뒤가 모두 다르다. 파일의 마지막 조각은 2048바이트보다 짧다.
+        let (photo, gif) = (MEDIA.start, MEDIA.end - BLOCK);
+        let (result, after) = run(keyboard(&[0, OURS + 3 * BLOCK, photo, gif, END - 1]));
+        assert_eq!(result.unwrap(), Outcome::Written(2 * BLOCK + END % BLOCK));
+        let left: Vec<_> = (0..END).filter(|i| after.flash[*i] != IMAGE[*i]).collect();
+        assert_eq!(left, [photo, gif], "사진과 GIF는 그대로다");
+        let last = after.pages().last().unwrap().len();
+        assert_eq!(last, END % PAGE + 12);
+        // 앞부분이 같아도 나머지가 망가졌으면 고친다. 블록 중간에서 끝나는 GIF 자리의 경계도 마찬가지다.
+        for at in [OURS, MEDIA.start - 1, MEDIA.end] {
+            let (result, after) = run(keyboard(&[at]));
+            assert_eq!(result.unwrap(), Outcome::Written(BLOCK), "{at:#x}");
+            assert!(after.flash == *IMAGE);
         }
+    }
+
+    #[test]
+    fn a_very_different_screen_needs_consent() {
+        let differs: Vec<_> = (0..=MANY / BLOCK).map(|i| OURS + i * BLOCK).collect();
+        let (result, after) = run(keyboard(&differs));
+        assert!(matches!(result, Ok(Outcome::VeryDifferent(n)) if n == MANY + BLOCK) && after.pages().is_empty());
+        let mut isp = Isp::open(after).unwrap();
+        assert_eq!(update(&mut isp, &IMAGE, true, &mut |_, _| {}).unwrap(), Outcome::Written(MANY + BLOCK));
+        assert!(isp.0.flash == *IMAGE);
     }
 
     #[test]

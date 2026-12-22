@@ -127,7 +127,7 @@ const CONTROLS: [(i32, &[Page], &str, Area); 40] = [
     (TEST, DECK, "실행해 보기", (748, 324, 100, 36)),
     (AUTOSTART, DECK, "Windows 시작 시 자동 실행 (트레이에서 시작)", (396, 412, 472, 30)),
     (CONNECT, DECK, "연결 켜기", (396, 540, 104, 38)),
-    (APPLY_ALL, DESIGN, "업데이터로 전체 적용", (562, 540, 174, 38)),
+    (APPLY_ALL, DESIGN, "업데이터로 복구", (606, 540, 130, 38)),
     (APPLY, DESIGN, "키보드에 적용", (746, 540, 122, 38)),
     (PICK, MEDIA, "파일 선택", (738, 122, 110, 36)),
     (TO_BACKGROUND, MEDIA, "배경", (416, 220, 110, 36)),
@@ -546,37 +546,41 @@ impl App {
         std::thread::spawn(move || poster.send(job(poster)));
     }
 
-    /// 키보드의 화면을 지금 설정과 같게 만든다. 업데이터로 전체를 넣거나(`all`) 바뀐 부분만 넣는다.
-    fn apply(&self, all: bool) {
+    /// 키보드의 화면을 지금 설정과 같게 만든다. 편집기가 다른 부분만 넣거나, 업데이터로 전체를 넣는다(`recover`).
+    fn apply(&self, recover: bool) {
         if self.busy.get() || self.updater_open() {
             return;
         }
         let wrong = self.model.borrow().rows.iter().position(|row| Target::parse(&row.target).is_err());
         let note = wrong.map_or(String::new(), |slot| format!("\n\n숫자패드 {} 버튼은 실행 대상을 찾을 수 없어 눌러도 열리지 않습니다.", KEYS[slot]));
-        let choice = if all {
-            ask(self.hwnd, "제조사 업데이터로 화면 전체를 다시 넣을까요?", &format!("처음 한 번, 또는 화면이 깨졌을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.\n\n업데이터가 열리면 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끈 다음 Start를 누르세요. OK가 보일 때까지 케이블을 빼지 마세요.{note}"), &["업데이터 열기"])
+        let choice = if recover {
+            ask(self.hwnd, "제조사 업데이터로 화면 전체를 다시 넣을까요?", &format!("키보드에 적용으로 고쳐지지 않을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.\n\n업데이터가 열리면 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끈 다음 Start를 누르세요. OK가 보일 때까지 케이블을 빼지 마세요.{note}"), &["업데이터 열기"])
         } else {
-            ask(self.hwnd, "키보드 화면을 껐나요?", &format!("USB 모드에서 Fn+스페이스를 5초쯤 눌러 화면을 끄고, 몇 초 뒤 적용 시작을 누르세요. AULA 프로그램은 닫아 주세요.\n\n바뀐 부분만 넣습니다. 키보드에 넣어 둔 사진, GIF, 배경은 그대로입니다. 끝날 때까지 케이블을 빼지 마세요.{note}"), &["적용 시작"])
+            ask(self.hwnd, "키보드 화면을 껐나요?", &format!("USB 모드에서 Fn+스페이스를 5초쯤 눌러 화면을 끄고, 몇 초 뒤 적용 시작을 누르세요. AULA 프로그램은 닫아 주세요.\n\n키보드와 다른 부분만 넣습니다. 넣어 둔 사진, GIF, 배경은 그대로입니다. 처음 넣을 때는 더 오래 걸립니다. 끝날 때까지 케이블을 빼지 마세요.{note}"), &["적용 시작"])
         };
         if choice.is_none() {
             return;
         }
         self.store();
         self.disconnect();
-        let (root, settings) = (self.root.clone(), self.model.borrow().clone());
-        if all {
-            self.begin("업데이터에 넣을 화면 파일을 만드는 중입니다…", move |_| {
-                Event::Prepared(guarded(|| updater::prepare(&root, &settings.theme, &render_all(&root, &settings)?)))
-            });
-        } else {
-            self.begin("화면을 만들고 키보드를 찾는 중입니다…", move |poster| Event::Applied(guarded(|| {
-                let started = Instant::now();
-                let outcome = isp::apply(&root, &settings.theme, &render_all(&root, &settings)?, &mut |stage, percent| {
-                    poster.send(Event::Progress(stage.into(), percent));
-                })?;
-                Ok((outcome, started.elapsed()))
-            })));
+        if !recover {
+            return self.write_changes(false);
         }
+        let (root, settings) = (self.root.clone(), self.model.borrow().clone());
+        self.begin("업데이터에 넣을 화면 파일을 만드는 중입니다…", move |_| {
+            Event::Prepared(guarded(|| updater::prepare(&root, &settings.theme, &render_all(&root, &settings)?)))
+        });
+    }
+
+    fn write_changes(&self, force: bool) {
+        let (root, settings) = (self.root.clone(), self.model.borrow().clone());
+        self.begin("화면을 만들고 키보드를 찾는 중입니다…", move |poster| Event::Applied(guarded(|| {
+            let started = Instant::now();
+            let outcome = isp::apply(&root, &settings.theme, &render_all(&root, &settings)?, force, &mut |stage, percent| {
+                poster.send(Event::Progress(stage.into(), percent));
+            })?;
+            Ok((outcome, started.elapsed()))
+        })));
     }
 
     /// 업데이터와 같은 USB 연결을 쓰므로 동시에 할 수 없다.
@@ -848,13 +852,23 @@ impl App {
             }
             Event::Applied(result) => {
                 self.set_busy(false);
+                if let Ok((isp::Outcome::VeryDifferent(bytes), _)) = result {
+                    self.show();
+                    // 제조사 업데이터는 127.6MB에 10분쯤 걸린다.
+                    let text = format!("키보드에 든 화면이 L99의 화면과 많이 다릅니다. 아직 아무것도 바꾸지 않았습니다.\n\nAULA L99가 맞을 때만 계속하세요. {}MB를 넣고 {}분쯤 걸립니다. 넣어 둔 사진, GIF, 배경은 그대로입니다. 끝날 때까지 케이블을 빼지 마세요.", bytes / 1_000_000, (bytes / 12_760_000).max(1) + 1);
+                    if ask(self.hwnd, "연결한 키보드가 AULA L99인가요?", &text, &["L99에 모두 넣기"]).is_some() {
+                        return self.write_changes(true);
+                    }
+                    self.set_status("키보드에 적용하지 않았습니다. 키보드는 그대로입니다.");
+                    return self.connect();
+                }
                 self.connect();
                 match result {
                     Ok((outcome, time)) => {
                         self.set_progress(100.0);
                         self.set_status(match outcome {
                             isp::Outcome::Written(bytes) => format!("바뀐 {:.1}MB를 넣고 내용까지 확인했습니다({}초). 키보드를 껐다 켜세요.", bytes as f64 / 1e6, time.as_secs()),
-                            isp::Outcome::AlreadySame => "키보드에 이미 같은 화면이 들어 있습니다.".into(),
+                            _ => "키보드에 이미 같은 화면이 들어 있습니다.".into(),
                         });
                         self.show();
                     }

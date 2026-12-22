@@ -1,6 +1,6 @@
 //! 시간, 조명, 절전·응답 속도, 키 설정을 키보드에 보낸다. 화면이 아니라 키보드 본체의 USB HID 채널을 쓰며, 유선 연결만 지원한다.
 //! 형식은 gavindi/Aula_L99_Linux(GPL-2.0)의 분석을 따른다.
-use crate::{keymap::{self, Map}, macros::{self, Macro}, monitor::Load, settings::Keys, weather::Weather, wide};
+use crate::{keymap::{self, Map}, macros::{self, Macro}, monitor::Load, music::BARS, settings::Keys, weather::Weather, wide};
 use anyhow::{Context, Result, bail, ensure};
 use std::{sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread::sleep, time::Duration};
 use windows::Win32::{
@@ -18,6 +18,7 @@ const SET_POWER: u8 = 0x17;
 const SET_KEYS: u8 = 0x11;
 const BEGIN_MACROS: u8 = 0x19;
 const SET_MACROS: u8 = 0x15;
+const SET_BARS: u8 = 0x78;
 const COMMIT: u8 = 0x02;
 const END: u8 = 0xf0;
 
@@ -129,14 +130,18 @@ impl Keyboard {
     }
 
     fn exchange(&self, data: &[u8; PACKET]) -> Option<[u8; PACKET]> {
+        self.exchange_after(data, Duration::from_millis(10))
+    }
+
+    fn exchange_after(&self, data: &[u8; PACKET], pause: Duration) -> Option<[u8; PACKET]> {
         let mut report = [0; PACKET + 1];
         report[1..].copy_from_slice(data);
         let size = report.len() as u32;
         let sent = unsafe { HidD_SetFeature(self.0, report.as_ptr().cast(), size) };
-        sleep(Duration::from_millis(10));
+        sleep(pause);
         report.fill(0);
         let received = sent && unsafe { HidD_GetFeature(self.0, report.as_mut_ptr().cast(), size) };
-        sleep(Duration::from_millis(10));
+        sleep(pause);
         received.then(|| report[1..].try_into().unwrap())
     }
 
@@ -178,6 +183,44 @@ impl Keyboard {
         ensure!(rest.iter().all(|block| self.write(block)), FAILED);
         self.exchange(last).context(FAILED)?;
         self.command(command(COMMIT, 0))
+    }
+}
+
+/// 음악 화면의 막대. 1초에 스무 번쯤 보내므로 연결을 열어 둔다.
+pub struct Bars(Option<Keyboard>);
+/// 한 번 보내는 데 걸리는 시간.
+pub const BARS_TIME: Duration = Duration::from_millis(30);
+const BARS_PAUSE: Duration = Duration::from_millis(5);
+
+/// 막대 색, 막대 뒤 배경(0은 없음), 배경 밝기 다음에 높이가 온다. 이 묶음에만 끝 표시가 없다.
+fn bars_block(color: u8, levels: &[u8; BARS]) -> [u8; PACKET] {
+    let mut p = [0; PACKET];
+    (p[0], p[2]) = (color, 100);
+    levels.iter().zip(&mut p[3..]).for_each(|(level, b)| *b = (*level).min(100));
+    p
+}
+
+impl Bars {
+    pub fn open() -> Result<Self> {
+        Ok(Self(if offline() { None } else { Some(Keyboard::open()?) }))
+    }
+
+    pub fn send(&self, color: u8, levels: &[u8; BARS]) -> Result<()> {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(keyboard) = &self.0 else { return Ok(()) };
+        // 다른 명령과 달리 확정이 먼저 온다.
+        for packet in [command(COMMIT, 0), command(SET_BARS, 1), bars_block(color, levels)] {
+            keyboard.exchange_after(&packet, BARS_PAUSE).context("음악 막대를 보내지 못했습니다. 유선(USB) 연결을 확인해 주세요.")?;
+        }
+        Ok(())
+    }
+
+    /// 막대는 마지막 높이로 멈춰 있고 조명도 음악 모드로 남는다. 그래서 막대를 내리고 조명을 다시 보낸다.
+    pub fn finish(self, color: u8, keys: &Keys) {
+        if self.send(color, &[0; BARS]).is_ok() {
+            drop(self);
+            let _ = set_light(keys);
+        }
     }
 }
 
@@ -237,6 +280,18 @@ mod tests {
         assert_eq!(time_block(&t, load, Weather { now: -4, high: 2, low: -8, ..weather })[17..20], [0, 2, 0]);
         assert_eq!(block[62..], [0xaa, 0x55]);
         assert_eq!(command(SET_TIME, 1)[..9], [4, 0x28, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    /// save_to_gif_17.pcapng의 첫 묶음. 배경만 끈 값(8 → 0)으로 바꿨다.
+    #[test]
+    fn bars_match_vendor_capture() {
+        let mut levels = [0; BARS];
+        levels[..5].copy_from_slice(&[25, 30, 12, 4, 1]);
+        let block = bars_block(4, &levels);
+        assert_eq!(block[..8], [4, 0, 100, 25, 30, 12, 4, 1]);
+        assert_eq!(block[8..], [0; 56]);
+        assert_eq!(bars_block(4, &[255; BARS])[3..21], [[100; 17].as_slice(), &[0]].concat());
+        assert_eq!(command(SET_BARS, 1)[..9], [4, 0x78, 0, 0, 0, 0, 0, 0, 1]);
     }
 
     /// 기대값은 gavindi/Aula_L99_Linux의 build_effect_blocks·build_settings_transfer가 만든 것이다.

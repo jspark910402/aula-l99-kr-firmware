@@ -4,13 +4,22 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}}, thread, time::{Duration, Instant}};
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Live {
     /// PC 상태를 보내는가.
     pub status: bool,
     /// 날씨를 받을 지역. 없으면 날씨를 받지 않는다.
     pub city: Option<String>,
+    /// 음악 막대를 움직이는가.
+    pub music: bool,
+    /// 막대 색. `music::COLORS`의 몇 번째인가.
+    pub bars: u8,
+}
+impl Default for Live {
+    fn default() -> Self {
+        Self { status: false, city: None, music: false, bars: 4 } // 제조사 프로그램의 처음 색
+    }
 }
 
 /// 제조사 프로그램은 1초마다 보낸다. 다른 전송을 막지 않도록 조금 느리게 한다.
@@ -20,7 +29,7 @@ const WEATHER_PERIOD: Duration = Duration::from_secs(30 * 60);
 const WEATHER_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// 뒤에서 도는 일. 버리면 곧 멈춘다.
-pub struct Worker(Arc<AtomicBool>);
+pub struct Worker(Arc<AtomicBool>, thread::JoinHandle<()>);
 impl Drop for Worker {
     fn drop(&mut self) {
         self.0.store(true, Relaxed);
@@ -30,8 +39,16 @@ impl Worker {
     pub(crate) fn start(work: impl FnOnce(&Stop) + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Stop(stop.clone());
-        thread::spawn(move || work(&seen));
-        Self(stop)
+        Self(stop, thread::spawn(move || work(&seen)))
+    }
+
+    /// 뒷정리까지 끝나기를 잠시 기다린다. 프로그램을 끝낼 때 쓴다.
+    pub fn finish(self) {
+        self.0.store(true, Relaxed);
+        let until = Instant::now() + Duration::from_secs(3);
+        while !self.1.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

@@ -12,7 +12,7 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
     cut::Cut,
-    live, monitor::Load, weather::{self, SKIES},
+    live, monitor::Load, music, weather::{self, SKIES},
     deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
@@ -72,6 +72,8 @@ const HIDE: i32 = 160;
 const LAYOUT_RESET: i32 = 161;
 const STATUS_ON: i32 = 170;
 const CITY: i32 = 171;
+const MUSIC_ON: i32 = 172;
+const MUSIC_COLOR: i32 = 173;
 const MACRO_NAME: i32 = 180;
 const RECORD: i32 = 181;
 const UNDO: i32 = 182;
@@ -97,6 +99,7 @@ const KEY_CLEAR: i32 = 374;
 const SEND_MAP: i32 = 375;
 /// 지역 목록. 첫 칸은 날씨를 받지 않는 것이다.
 const CITIES: i32 = 400;
+const BAR_COLORS: i32 = 450;
 /// 키에 묶을 매크로 목록. 마지막 칸은 매크로 화면으로 간다.
 const MACROS: i32 = 430;
 const TRAY_OPEN: i32 = 200;
@@ -131,7 +134,7 @@ const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::
 const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator", "music", "live"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 69] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 71] = [
     (PAGE_DECK, ALL, "바로가기", (-94, 20, 84, 42)),
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -156,6 +159,8 @@ const CONTROLS: [(i32, &[Page], &str, Area); 69] = [
     (KEY_MACRO, REMAP, "매크로", (540, 312, 104, 32)),
     (STATUS_ON, LIVE, "보내기", (758, 114, 90, 34)),
     (CITY, LIVE, "지역", (758, 188, 90, 34)),
+    (MUSIC_COLOR, LIVE, "막대 색", (660, 262, 90, 34)),
+    (MUSIC_ON, LIVE, "움직이기", (758, 262, 90, 34)),
     (KEY_OFF, REMAP, "사용 안 함", (652, 312, 104, 32)),
     (KEY_DEFAULT, REMAP, "원래대로", (764, 312, 104, 32)),
     (KEY_IMPORT, REMAP, "AULA 설정 가져오기", (20, 734, 170, 38)),
@@ -242,6 +247,7 @@ enum Event {
     TimeSet(Result<()>),
     KeysSet(&'static str, Result<()>),
     Status(live::Report),
+    Music(music::State),
 }
 
 /// 작업 스레드에서 창으로 이벤트를 보낸다.
@@ -285,7 +291,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | MUSIC_COLOR | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -352,6 +358,10 @@ struct App {
     macro_at: Cell<usize>,
     exact: Cell<bool>,
     recording: RefCell<Option<(Recorder, recorder::Listener)>>,
+    /// 움직이고 있는 음악 막대와 그 상태.
+    music: RefCell<Option<live::Worker>>,
+    tune: music::Tune,
+    music_state: RefCell<Option<music::State>>,
     /// 보내고 있는 PC 상태와 마지막 결과.
     feed: RefCell<Option<live::Worker>>,
     report: RefCell<Option<live::Report>>,
@@ -1156,8 +1166,27 @@ impl App {
     fn live_changed(&self) {
         if self.page.get() == Page::Live {
             self.redraw(CARD);
-            unsafe { let _ = InvalidateRect(Some(self.control(STATUS_ON)), None, false); }
+            for id in [STATUS_ON, MUSIC_ON] {
+                unsafe { let _ = InvalidateRect(Some(self.control(id)), None, false); }
+            }
         }
+    }
+
+    /// 막대 색과 되돌릴 조명을 알려 준다.
+    fn tune(&self) {
+        let model = self.model.borrow();
+        *self.tune.lock().unwrap() = (model.live.bars.min(music::COLORS.len() as u8 - 1), model.keys);
+    }
+
+    fn play_bars(&self) {
+        *self.music.borrow_mut() = None;
+        *self.music_state.borrow_mut() = None;
+        self.tune();
+        if self.model.borrow().live.music {
+            let poster = self.poster();
+            *self.music.borrow_mut() = Some(music::start(self.tune.clone(), move |state| poster.send(Event::Music(state))));
+        }
+        self.live_changed();
     }
 
     fn set_time(&self) {
@@ -1285,6 +1314,12 @@ impl App {
                     self.live_changed();
                 }
             }
+            Event::Music(state) => {
+                if self.music.borrow().is_some() {
+                    *self.music_state.borrow_mut() = Some(state);
+                    self.live_changed();
+                }
+            }
             Event::UpdaterClosed => {
                 self.updater.set(false);
                 keyboard::pause(self.busy.get());
@@ -1337,6 +1372,10 @@ impl App {
             return;
         }
         self.disconnect();
+        // 멈춘 막대와 음악 조명이 키보드에 남지 않게 한다.
+        if let Some(music) = self.music.borrow_mut().take() {
+            music.finish();
+        }
         tray(self.hwnd, WM_TRAY, false);
         unsafe { let _ = DestroyWindow(self.hwnd); }
     }
@@ -1405,7 +1444,10 @@ impl App {
             PAGE_SCREEN => self.show_page(Page::Screen),
             PAGE_LIGHT => self.show_page(Page::Light),
             EFFECT..SEND_LIGHT => self.choose_key(id),
-            SEND_LIGHT => self.send_keys("조명", keyboard::set_light),
+            SEND_LIGHT => {
+                self.tune();
+                self.send_keys("조명", keyboard::set_light)
+            }
             SEND_POWER => self.send_keys("절전·응답 속도", keyboard::set_power),
             PAGE_KEYS => self.show_page(Page::Keys),
             PAGE_LIVE => self.show_page(Page::Live),
@@ -1434,6 +1476,18 @@ impl App {
             STATUS_ON => {
                 self.model.borrow_mut().live.status ^= true;
                 self.feed();
+            }
+            MUSIC_ON => {
+                let on = !self.model.borrow().live.music;
+                self.model.borrow_mut().live.music = on;
+                self.play_bars();
+                self.set_status(if on { "키보드 홈에서 음악을 누르면 막대가 보입니다. 움직이는 동안 키보드 조명도 음악에 맞춰 바뀝니다." } else { "막대를 멈추고 조명을 되돌립니다." });
+            }
+            MUSIC_COLOR => tray_menu(self.hwnd, &(BAR_COLORS..).zip(music::COLORS).collect::<Vec<_>>()),
+            _ if (BAR_COLORS..BAR_COLORS + music::COLORS.len() as i32).contains(&id) => {
+                self.model.borrow_mut().live.bars = (id - BAR_COLORS) as u8;
+                self.tune();
+                self.live_changed();
             }
             CITY => {
                 let items: Vec<_> = std::iter::once("날씨 받지 않기").chain(weather::CITIES.iter().map(|c| c.0)).zip(CITIES..).map(|(name, id)| (id, name)).collect();
@@ -1770,7 +1824,7 @@ impl App {
         let report = self.report.borrow();
         let theme = self.theme.borrow();
         theme.text(dc, Font::Title, FG, (396, 22, 472, 36), "실시간", DT_LEFT);
-        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "PC의 상태와 날씨를 키보드의 실시간 화면에 보냅니다.", DT_LEFT);
+        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "PC의 상태와 날씨, 음악에 맞춘 막대를 키보드 화면에 보냅니다.", DT_LEFT);
         theme.text(dc, Font::Bold, FG, (416, 116, 330, 24), "PC 상태", DT_LEFT);
         let (text, color) = match report.as_ref() {
             _ if !live.status => ("꺼져 있습니다".into(), MUTED),
@@ -1788,6 +1842,14 @@ impl App {
             Some(Ok(w)) => (format!("{} {}℃ (최고 {} · 최저 {}) · 습도 {}%", SKIES[w.sky as usize], w.now, w.high, w.low, w.humidity), GREEN),
         };
         theme.text(dc, Font::Small, color, (416, 216, 330, 36), &text, DT_WORDBREAK);
+        theme.text(dc, Font::Bold, FG, (416, 264, 236, 24), &format!("음악 막대 · {}", music::COLORS.get(live.bars as usize).unwrap_or(&music::COLORS[0])), DT_LEFT);
+        let (text, color) = match self.music_state.borrow().as_ref() {
+            _ if !live.music => ("꺼져 있습니다".into(), MUTED),
+            None | Some(music::State::Waiting) => ("PC에서 소리가 나기를 기다립니다".into(), MUTED),
+            Some(music::State::Playing) => ("소리에 맞춰 움직이고 있습니다".into(), GREEN),
+            Some(music::State::Failed(e)) => (e.clone(), ACCENT),
+        };
+        theme.text(dc, Font::Small, color, (416, 290, 236, 36), &text, DT_WORDBREAK);
         theme.text(dc, Font::Small, MUTED, (396, 404, 472, 54), "유선(USB) 연결이고 편집기가 켜져 있는 동안에만 보냅니다. 키보드는 영하의 기온을 표시하지 못해 0으로 나옵니다. AULA 프로그램과 함께 쓰면 값이 서로 바뀝니다. 날씨 제공: Open-Meteo.com", DT_WORDBREAK);
         match view {
             Ok(view) => blit(dc, &view, theme.rect(SCREEN)),
@@ -1884,6 +1946,7 @@ impl App {
                 EXACT => self.exact.get(),
                 _ if (PLAY..PLAY + PLAYS.len() as i32).contains(&id) => self.model.borrow().macros.get(self.macro_at.get()).is_some_and(|m| m.play == PLAYS[(id - PLAY) as usize].0),
                 STATUS_ON => self.model.borrow().live.status,
+                MUSIC_ON => self.model.borrow().live.music,
                 EFFECT..SEND_LIGHT => self.key_selected(id),
                 _ if (COLUMN..COLUMN + 3).contains(&id) => self.model.borrow().layout.columns == COLUMNS[(id - COLUMN) as usize],
                 _ if (BAR_BUTTON..BAR_BUTTON + 4).contains(&id) => self.model.borrow().layout.bar[(id - BAR_BUTTON) as usize],
@@ -2158,6 +2221,9 @@ fn run() -> Result<()> {
             recording: RefCell::new(None),
             feed: RefCell::new(None),
             report: RefCell::new(None),
+            music: RefCell::new(None),
+            tune: music::Tune::default(),
+            music_state: RefCell::new(None),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         APP.with(|cell| { let _ = cell.set(app); });
@@ -2174,6 +2240,7 @@ fn run() -> Result<()> {
             app.set_status(READY);
             app.connect();
             app.feed();
+            app.play_bars();
             DragAcceptFiles(hwnd, true);
             let poster = app.poster();
             instance.on_call(move || poster.send(Event::Show));

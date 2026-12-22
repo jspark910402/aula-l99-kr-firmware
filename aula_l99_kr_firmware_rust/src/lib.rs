@@ -16,6 +16,7 @@ pub mod macros;
 pub mod media;
 pub mod modern;
 pub mod monitor;
+pub mod music;
 pub mod panel;
 pub mod pixels;
 pub mod serial;

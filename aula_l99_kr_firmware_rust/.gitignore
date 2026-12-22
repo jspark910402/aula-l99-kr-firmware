@@ -1,0 +1,13 @@
+/target/
+/dist/
+/data/
+/generated/
+/update-package/
+
+# 재배포 권리가 불분명한 제조사 파일 (../README.md 참고)
+/vendor/
+/assets/
+*.exe
+*.dll
+UartTFT-II_Flash.bin
+HFD_Code*.bin

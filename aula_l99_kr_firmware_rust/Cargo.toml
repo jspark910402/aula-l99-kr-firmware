@@ -1,0 +1,60 @@
+[package]
+name = "aula_l99_kr_firmware_rust"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "L99 KR Firmware With RUST: AULA L99 화면 편집기 (Windows)"
+publish = false
+
+[lib]
+name = "l99"
+
+[[bin]]
+name = "L99StreamDeck"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+anyhow = "1"
+crc32fast = "1.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "bmp", "webp", "gif"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security",
+    "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Environment",
+    "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry",
+    "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+winresource = "0.1"
+
+# 127MB 이미지의 압축 해제·해시·CRC가 개발 빌드에서도 느려지지 않도록 한다.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.zip]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,339 @@
+//! 제조사 원본 화면으로 새 디자인이 바꾸는 범위와 결과를 확인한다.
+use l99::{media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, theme::{self, Theme}, updater};
+use std::{fs, path::PathBuf, sync::LazyLock};
+
+/// 늘려서 옮긴 그림 표와 언어마다의 그림 수.
+const TABLE: usize = 0xA4_0000;
+const ICONS: usize = 583;
+const PAGES: usize = 0x2_1DD0;
+
+fn root() -> PathBuf {
+    env!("CARGO_MANIFEST_DIR").into()
+}
+static ORIGINAL: LazyLock<Vec<u8>> = LazyLock::new(|| layout::read_stock(&root()).unwrap());
+
+fn u16s(data: &[u8]) -> Vec<u16> {
+    data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+}
+fn u32_at(data: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize
+}
+
+/// 그림 표를 옮긴 원본. 메뉴를 바꾸기 전과 비교할 때 쓴다.
+fn prepared() -> Vec<u8> {
+    let mut image = ORIGINAL.clone();
+    modern::prepare(&mut image).unwrap();
+    image
+}
+
+#[test]
+fn stock_gains_only_a_table_and_two_pages() {
+    let image = prepared();
+    let rows = [1, 29].map(|page| PAGES + page * 12);
+    for range in [0..0x30, 0x38..rows[0], rows[0] + 12..rows[1], rows[1] + 12..TABLE, 0xA4_4000..image.len()] {
+        assert!(image[range.clone()] == ORIGINAL[range.clone()], "{range:x?}");
+    }
+    // 옮긴 표에서 원래 그림의 번호와 내용은 그대로다.
+    let old = u32_at(&ORIGINAL, 0x30);
+    assert_eq!((u32_at(&image, 0x30), u32_at(&image, 0x34)), (TABLE, ICONS));
+    for bank in 0..2 {
+        let (from, to) = (old + bank * 569 * 12, TABLE + bank * ICONS * 12);
+        assert!(image[to..to + 569 * 12] == ORIGINAL[from..from + 569 * 12]);
+    }
+    // 홈은 원래 요소와 터치 뒤에 하나씩만 늘었다.
+    for (at, extra) in [(0, 19), (6, 19)] {
+        let (list, stock) = (list(&image, rows[0] + at), list(&ORIGINAL, rows[0] + at));
+        assert_eq!(list.len(), stock.len() + extra);
+        assert_eq!(&list[..stock.len()], stock);
+    }
+    let touch = u16s(&list(&image, rows[0] + 6)[0x10a + 3..]);
+    assert_eq!(touch, [167, 280, 226, 348, 51, 0xffff, 0xffff, 29]);
+    assert_eq!(u16s(&list(&image, rows[0])[0xcc + 5..]), [7, 167, 280, 569, 0xffff, 0, 0]);
+}
+
+fn list(data: &[u8], row: usize) -> &[u8] {
+    &data[u32_at(data, row)..][..u16s(&data[row + 4..row + 6])[0] as usize]
+}
+
+#[test]
+fn modern_image_changes_only_known_ranges() {
+    let before = prepared();
+    let mut image = ORIGINAL.clone();
+    modern::patch(&mut image, &Theme::default()).unwrap();
+    let mut allowed = vec![(0xA4_4000, 0xAE_0000 - 0xA4_4000)]; // 비어 있던 공간
+    for bank in 0..2 {
+        allowed.push((TABLE + (bank * ICONS + 569) * 12, 14 * 12)); // 더한 그림 14개의 설명
+        for icon in [0, 560].into_iter().skip(bank) {
+            let row = TABLE + (bank * ICONS + icon) * 12;
+            assert_eq!(before[row..row + 12], image[row..row + 12]);
+            allowed.push((u32_at(&image, row), u32_at(&image, row + 8) & 0xff_ffff));
+        }
+    }
+    allowed.push((TABLE + ICONS * 12, 12)); // 한국어 홈 메뉴는 전용 영역으로 옮긴다.
+    allowed.extend(modern::menus().unwrap().iter().map(|(at, _, body)| (*at, body.len())));
+    allowed.sort();
+    let mut at = 0;
+    for (start, len) in allowed {
+        if start > at {
+            assert!(image[at..start] == before[at..start], "{at:#x}..{start:#x}");
+        }
+        at = at.max(start + len);
+    }
+    assert!(image[at..] == before[at..]);
+}
+
+/// 그림 표의 한 줄이 실제로 쓰는 구간과 크기. 비었거나 쓰레기 값인 줄은 None.
+fn picture(data: &[u8], row: usize) -> Option<(usize, usize, u16, u16)> {
+    let (at, size, wh) = (u32_at(data, row), u32_at(data, row + 8), u16s(&data[row + 4..row + 8]));
+    let (w, h, kind, size) = (wh[0], wh[1], size >> 24, size & 0xff_ffff);
+    let len = if kind == 3 { size } else { w as usize * h as usize * 2 };
+    (w <= 320 && h <= 480 && kind <= 3 && size > 0).then_some((at, len, w, h))
+}
+
+/// (종류, 내용 위치, 길이)
+fn records(data: &[u8], at: usize, len: usize, head: usize) -> Vec<(u16, usize, usize)> {
+    let (mut p, mut out) = (at, vec![]);
+    while p < at + len {
+        let size = (data[p + head - 1] & 0x7f) as usize;
+        out.push((u16s(&data[p..p + 2])[0], p + head, size));
+        p += head + size;
+    }
+    out
+}
+
+#[test]
+fn modern_menus_keep_behaviour_and_other_pictures() {
+    let original = prepared();
+    let mut image = ORIGINAL.clone();
+    modern::patch(&mut image, &Theme::default()).unwrap();
+    let (icons, backgrounds) = (TABLE, u32_at(&image, 0x20));
+    assert!(image[..PAGES] == original[..PAGES]);
+
+    // 29번(바로가기)을 뺀 모든 화면: 터치와 요소 구성은 그대로, 그림의 위치만 바뀐다.
+    let mut renamed = vec![];
+    for page in 0..29 {
+        let row = PAGES + page * 12;
+        assert_eq!(image[row..row + 12], original[row..row + 12]);
+        let (touch, len) = (u32_at(&image, row + 6), u16s(&image[row + 10..row + 12])[0] as usize);
+        assert!(image[touch..touch + len] == original[touch..touch + len], "{page}번 화면의 터치");
+        let (display, len) = (u32_at(&image, row), u16s(&image[row + 4..row + 6])[0] as usize);
+        for (kind, at, size) in records(&original, display, len, 5) {
+            assert_eq!(image[at - 5..at + 2], original[at - 5..at + 2]);
+            if kind != 3 {
+                assert!(image[at + 6..at + size] == original[at + 6..at + size]);
+                assert!(kind == 5 || image[at..at + size] == original[at..at + size]);
+                continue;
+            }
+            let (old, new) = (u16s(&original[at..at + size]), u16s(&image[at..at + size]));
+            assert_eq!(old[4..], new[4..]);
+            if old[3] != new[3] {
+                renamed.push((page, old[3], new[3]));
+            }
+            for bank in 0..2 {
+                let last = if new[4] == 0xffff { new[3] } else { new[4] };
+                for icon in new[3]..=last {
+                    let Some((_, _, w, h)) = picture(&image, icons + (bank * ICONS + icon as usize) * 12) else { continue };
+                    assert!(new[1] + w <= 320 && new[2] + h <= 480, "{page}번 화면의 {icon}번 그림이 밖으로 나감");
+                }
+            }
+        }
+    }
+    assert_eq!(renamed, [(8, 66, 88)]); // 운영체제 화면이 제 이름을 갖는다.
+
+    // 새 그림끼리, 또 그대로 둔 그림과 겹치지 않는다. 안 바뀐 그림은 내용도 그대로다.
+    let rows = (0..ICONS * 2).map(|i| icons + i * 12).chain((0..30).map(|i| backgrounds + i * 12));
+    let popup = [6, 7, 27].map(|i| backgrounds + i * 12); // 알림 창 배경은 제자리에서 바꾼다.
+    let mut spans = vec![];
+    for row in rows {
+        let Some((at, len, ..)) = picture(&image, row) else { continue };
+        // 534번(영어 일요일)은 새 그림이 우연히 원래 자리에 같은 크기로 들어간다.
+        let in_place = [0, 534, 560].iter().any(|i| row == icons + i * 12 || row == icons + (ICONS + i) * 12);
+        if image[row..row + 12] == original[row..row + 12] && !in_place && !popup.contains(&row) {
+            assert!(image[at..at + len] == original[at..at + len], "{row:#x}");
+        }
+        if u32_at(&image, row + 8) >> 24 == 3 {
+            // LT 압축: 머리말의 크기가 표와 같고, 풀면 정확히 화면 크기가 된다.
+            let head = &image[at..at + len];
+            assert_eq!((&head[..2], u32_at(head, 8).next_multiple_of(2)), (&b"LT"[..], len)); // 표에는 짝수로 올려 적는다.
+            let (mut data_at, mut pixels) = (12 + head[6] as usize * 516, 0);
+            for block in 0..head[6] as usize {
+                let info = u32_at(head, 12 + block * 516);
+                let body = &head[data_at..data_at + (info & 0xff_ffff)];
+                pixels += if info >> 24 == 0 { body.len() } else { body.chunks_exact(2).map(|r| r[0] as usize + 1).sum() };
+                data_at += body.len();
+            }
+            assert_eq!((data_at.next_multiple_of(2), pixels), (len, u16s(&head[2..6]).iter().map(|v| *v as usize).product()));
+        }
+        spans.push((at, at + len));
+    }
+    spans.sort();
+    spans.dedup();
+    let overlaps = |spans: &[(usize, usize)]| spans.windows(2).filter(|w| w[0].1 > w[1].0).count();
+    assert_eq!(overlaps(&spans), 0);
+
+    // 한 번 적용한 화면이나 다른 화면에는 적용하지 않는다.
+    assert!(modern::patch(&mut image, &Theme::default()).is_err());
+}
+
+#[test]
+fn modern_page_is_well_formed() {
+    let mut image = ORIGINAL.clone();
+    modern::patch(&mut image, &Theme::default()).unwrap();
+    let before_tiles = image.clone();
+    let tiles: Vec<_> = (0..12).map(|i| {
+        let row = Row { name: format!("버튼 {i}"), ..Default::default() };
+        modern::tile(&Theme::default(), &row, &Source::Empty).unwrap()
+    }).collect();
+    let mut pictures = tiles.clone();
+    let choice = |i| if i % 3 == 0 { Source::Image(l99::glyphs::draw(0xE774, [85, 221, 136], 44).unwrap()) } else { Source::Empty };
+    let home = modern::home(&Theme::default(), &(0..11).map(choice).collect::<Vec<_>>()).unwrap();
+    pictures.extend(home.clone());
+    modern::install(&mut image[BASE..BASE + CAPACITY], &pictures).unwrap();
+    // 홈 화면이 가리키는 그림이 고른 그림이고, 모두 그림 자리 안에 있다. 영어 메뉴는 그대로다.
+    for (row, im) in [(ICONS, &home[0]), (569, &home[1]), (ICONS + 569, &home[1])] {
+        let (at, len, w, h) = picture(&image, TABLE + row * 12).unwrap();
+        assert_eq!((w as u32, h as u32), im.dimensions());
+        assert!(at >= BASE && at + len <= BASE + CAPACITY && at % 4 == 0);
+        let shown = pixels::decode(&image[at..], w as u32, h as u32);
+        assert!(shown.pixels().zip(im.pixels()).all(|(a, b)| a.0.iter().zip(b.0).all(|(x, y)| x.abs_diff(y) <= 8)));
+    }
+    // 그림만 바꾸면 그림 자리 밖은 같아야 한다.
+    assert!(image[..BASE] == before_tiles[..BASE] && image[BASE + CAPACITY..] == before_tiles[BASE + CAPACITY..]);
+
+    let page = PAGES + 29 * 12;
+    let display = list(&image, page);
+    let touch = list(&image, page + 6);
+    let mut cards = vec![];
+    let mut at = 0;
+    while at < display.len() {
+        let len = (display[at + 4] & 0x7f) as usize;
+        if display[at] == 3 {
+            let v = u16s(&display[at + 5..at + 5 + len]);
+            if v[3] >= 570 {
+                let row = TABLE + v[3] as usize * 12;
+                let size = u16s(&image[row + 4..row + 8]);
+                let (addr, bytes) = (u32_at(&image, row), u32_at(&image, row + 8));
+                if v[3] == 570 {
+                    assert_eq!((bytes >> 24, u32_at(&image, addr + 8)), (3, bytes & 0xff_ffff)); // 압축한 배경
+                } else {
+                    assert_eq!(bytes, (size[0] as usize * size[1] as usize * 2) | 2 << 24);
+                }
+                assert!(addr >= 0xA44000 && addr + (bytes & 0xff_ffff) <= 0xAE0000 && addr % 4 == 0);
+                assert!(v[1] + size[0] <= 320 && v[2] + size[1] <= 480);
+                cards.push((v[1], v[2], size[0], size[1], addr));
+            }
+        }
+        at += 5 + len;
+    }
+    assert_eq!((at, cards.len()), (display.len(), 13));
+    assert_eq!(cards[0].4, 0xA44000, "배경을 먼저 그린다");
+    let buttons: Vec<_> = touch.chunks_exact(19).map(|b| u16s(&b[3..])).collect();
+    assert_eq!((touch.len(), buttons.len()), (247, 13));
+    assert_eq!((buttons[0][4], buttons[0][7]), (55, 1));
+    for (i, (button, card)) in buttons[1..].iter().zip(&cards[1..]).enumerate() {
+        assert_eq!(button[..4], [card.0, card.1, card.0 + card.2 - 1, card.1 + card.3 - 1]);
+        // 그림 주소가 가리키는 실제 픽셀이 그 버튼의 타일이어야 한다.
+        let shown = pixels::decode(&image[card.4..], card.2 as u32, card.3 as u32);
+        assert!(shown.pixels().zip(tiles[i].pixels()).all(|(a, b)| a.0.iter().zip(b.0).all(|(x, y)| x.abs_diff(y) <= 8)));
+    }
+    assert_eq!(buttons[1..].iter().map(|b| b[4]).collect::<Vec<_>>(), [63, 59, 60, 61, 56, 57, 58, 52, 53, 54, 49, 64]);
+}
+
+#[test]
+fn renders_real_shell_icons() {
+    l99::launch::init_com();
+    let row = Row { name: "탐색기".into(), target: r"%SystemRoot%\explorer.exe".into(), icon: String::new() };
+    assert!(matches!(icons::source(&root(), &row).unwrap(), Source::Image(_)));
+    assert_eq!(icons::render(&root(), &Theme::default(), &row).unwrap().dimensions(), (92, 90));
+}
+
+#[test]
+fn firmware_package_is_complete_and_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path();
+    for file in [layout::STOCK, "vendor/HFD_ISP_TOOL_V1.31.exe", "vendor/Flash.ini", "vendor/platforms/qwindows.dll"] {
+        fs::create_dir_all(temp.join(file).parent().unwrap()).unwrap();
+        fs::copy(root().join(file), temp.join(file)).unwrap();
+    }
+    l99::launch::init_com();
+    let mut rows = Settings::default().rows;
+    let samples = [("탐색기", r"%SystemRoot%\explorer.exe"), ("메모장", r"%SystemRoot%\System32\notepad.exe"), ("유튜브", "https://www.youtube.com"),
+        ("내 문서", r"%USERPROFILE%\Documents"), ("Visual Studio Code", r"%SystemRoot%\System32\cmd.exe"), ("아주 긴 버튼 이름 예시", r"%SystemRoot%")];
+    for (row, (name, target)) in rows.iter_mut().zip(samples) {
+        (row.name, row.target) = (name.into(), target.into());
+    }
+    let mut settings = Settings::default();
+    settings.rows = rows;
+    settings.home[1] = l99::glyphs::id(0xE945, [68, 221, 221]);
+    settings.home[10] = l99::glyphs::id(0xE99A, [255, 119, 187]);
+    settings.theme = Theme { accent: theme::ACCENTS[5], card: theme::CARDS[2], background: theme::BACKGROUNDS[2] };
+    let tiles = icons::pictures(temp, &settings).unwrap();
+    let exe = updater::prepare(temp, &settings.theme, &tiles).unwrap();
+    assert!(exe.exists() && temp.join("update-package/platforms/qwindows.dll").exists());
+    let image = fs::read(temp.join("update-package/UartTFT-II_Flash.bin")).unwrap();
+    assert_eq!(image.len(), ORIGINAL.len());
+    if let Ok(path) = std::env::var("L99_DUMP") {
+        fs::write(path, &image).unwrap();
+    }
+    // 실행 펌웨어가 섞인 폴더는 거부한다.
+    fs::write(temp.join("update-package/hfd_code_v2.3.bin"), b"x").unwrap();
+    assert!(updater::prepare(temp, &settings.theme, &tiles).is_err());
+}
+
+/// 제조사 애니메이션을 풀어 다시 만들면 바이트까지 같아야 한다.
+#[test]
+fn vendor_animation_and_image_round_trip() {
+    let data = &ORIGINAL[Slot::Gif.base() as usize..];
+    let count = data[13] as usize;
+    let delay = u16s(&data[16..18])[0];
+    let frames: Vec<Frame> = (0..count).map(|i| {
+        let frame = &data[u32_at(data, i * 20)..];
+        let size = u32_at(frame, 12) & 0xff_ffff;
+        let content = &frame[528..528 + size];
+        let pixels = if frame[15] == 0 { content.to_vec() } else {
+            content.chunks_exact(2).flat_map(|r| std::iter::repeat_n(r[1], r[0] as usize + 1)).collect()
+        };
+        Frame { palette: u16s(&frame[16..528]).try_into().unwrap(), pixels }
+    }).collect();
+    let blob = Media::Gif { frames, delay }.blob();
+    assert_eq!((count, delay, blob.len()), (171, 50, 26_005_628));
+    assert!(blob == data[..blob.len()]);
+
+    let photo = &ORIGINAL[Slot::Photo.base() as usize..][..11 + 320 * 480 * 2];
+    assert!(Media::Image(u16s(&photo[11..])).blob() == photo);
+}
+
+/// 테마는 색만 바꾼다. 그림의 자리·크기·투명도와 화면 구성은 기본 테마와 같아야 한다.
+#[test]
+fn themes_only_change_colors() {
+    let mut plain = ORIGINAL.clone();
+    modern::patch(&mut plain, &Theme::default()).unwrap();
+    let table = TABLE;
+    for (accent, card, background) in [(5, 2, 0), (0, 0, 2), (8, 6, 6)] {
+        let chosen = Theme { accent: theme::ACCENTS[accent], card: theme::CARDS[card], background: theme::BACKGROUNDS[background] };
+        let mut image = ORIGINAL.clone();
+        modern::patch(&mut image, &chosen).unwrap();
+        assert!(image[BASE + CAPACITY..] == plain[BASE + CAPACITY..]);
+        // 바로가기 배경(570)은 새로 압축하므로 길이가 달라질 수 있다.
+        for row in (0..ICONS * 2).filter(|r| r % ICONS != 570) {
+            let at = table + row * 12;
+            assert!(image[at..at + 12] == plain[at..at + 12], "그림 {row}");
+            let Some((at, len, ..)) = picture(&plain, at) else { continue };
+            if plain[table + row * 12 + 11] == 2 && at < BASE {
+                let alpha = |d: &[u8]| d[at..at + len].iter().skip(1).step_by(2).map(|b| b >> 4).collect::<Vec<_>>();
+                assert!(alpha(&image) == alpha(&plain), "그림 {row}의 투명도");
+            }
+        }
+        let backgrounds = u32_at(&plain, 0x20);
+        for page in 0..30 {
+            let row = backgrounds + page * 12;
+            if background != 0 && modern::PLAIN_PAGES.contains(&page) {
+                let (at, kind) = (u32_at(&image, row), u32_at(&image, row + 8));
+                assert_eq!((&image[at..at + 2], kind >> 24, u32_at(&image, at + 8)), (&b"LT"[..], 3, kind & 0xff_ffff));
+                assert_eq!(u16s(&image[at + 2..at + 6]), [320, 480]);
+            } else {
+                assert!(image[row..row + 12] == plain[row..row + 12], "배경 {page}");
+            }
+        }
+    }
+}

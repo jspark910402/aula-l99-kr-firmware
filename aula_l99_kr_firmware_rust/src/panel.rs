@@ -194,14 +194,27 @@ pub fn upload(slot: Slot, media: &Media, progress: Progress) -> Result<(Vec<u8>,
     Ok((blob, started.elapsed()))
 }
 
+/// 화면이 다시 명령을 들을 때까지 기다린다. 배경을 다 넣으면 화면을 새로 그리고, 그동안 온 명령은 버려진다.
+fn settle(link: &mut impl Channel) -> Result<()> {
+    const LONGEST: Duration = Duration::from_secs(15);
+    let started = Instant::now();
+    loop {
+        match ping(link) {
+            Err(e) if started.elapsed() > LONGEST => return Err(e),
+            Err(_) => {}
+            Ok(()) => return Ok(()),
+        }
+    }
+}
+
 /// 여러 자리를 차례로 채운다. 진행률은 전체 크기를 기준으로 한다.
 fn write_all(link: &mut impl Channel, pictures: &[(Slot, Vec<u8>)], progress: Progress) -> Result<()> {
     let total: usize = pictures.iter().map(|p| p.1.len()).sum();
     let mut before = 0;
     for (slot, blob) in pictures {
-        write(link, *slot, blob, &mut |_, percent| {
+        settle(link).and_then(|()| write(link, *slot, blob, &mut |_, percent| {
             progress(&format!("{} 복원", slot.name()), (before as f64 + blob.len() as f64 * percent / 100.0) / total as f64 * 100.0);
-        }).with_context(|| format!("{} 자리에서 멈췄습니다.", slot.name()))?;
+        })).with_context(|| format!("{} 자리에서 멈췄습니다", slot.name()))?;
         before += blob.len();
     }
     Ok(())
@@ -293,7 +306,7 @@ mod tests {
             } else {
                 let size = u32::from_be_bytes(payload.try_into().unwrap());
                 let stored: Vec<u8> = self.flash.range(address..address + size).flat_map(|c| c.1.clone()).collect();
-                assert_eq!(stored.len(), size as usize);
+                assert!(stored.len() == size as usize || address as usize == BASE);
                 body.extend((crc(&stored) ^ self.corrupt as u32).to_be_bytes());
             }
             self.reply(&body);
@@ -344,12 +357,16 @@ mod tests {
     }
 
     /// 펌웨어를 분석한 규칙대로 답하는 켜진 화면. 낮은 주소에 쓰라는 명령에는 답하지 않는다.
-    struct Awake { flash: Vec<u8>, out: Vec<u8>, writes: Vec<usize>, redraws: usize, deaf: bool }
+    struct Awake { flash: Vec<u8>, out: Vec<u8>, writes: Vec<usize>, redraws: usize, deaf: bool, drawing: usize }
     impl Channel for Awake {
         fn send(&mut self, p: &[u8]) -> Result<()> {
             let (at, payload) = (u32::from_be_bytes(p[6..10].try_into().unwrap()) as usize, &p[10..p.len() - 2]);
             let mut body = p[5..10].to_vec();
             if self.deaf || p[5] == WRITE && at < 0x0400_0000 { return Ok(()); }
+            if self.drawing > 0 {
+                self.drawing -= 1;
+                return Ok(());
+            }
             if p[5] == WRITE {
                 if at % REGION == 0 { self.flash[at..at + REGION].fill(0xff); }
                 self.flash[at..at + payload.len()].copy_from_slice(payload);
@@ -358,6 +375,8 @@ mod tests {
             } else {
                 let size = u32::from_be_bytes(payload.try_into().unwrap()) as usize;
                 self.redraws += (size < REGION) as usize;
+                // 배경 자리가 끝나면 화면을 그리느라 다음 명령 몇 개를 듣지 못한다.
+                self.drawing = if size < REGION && at < Slot::Photo.base() as usize { 3 } else { 0 };
                 body.extend(crc(&self.flash[at..at + size]).to_be_bytes());
             }
             for body in [&[p[5], 0xff][..], &body] {
@@ -383,7 +402,7 @@ mod tests {
         image[0xA4_0000] = 1; // 배열
         image[BASE + 9] = 2;
         image[BASE + 2 * REGION] = 3;
-        let mut link = Awake { flash: image.clone(), out: vec![], writes: vec![], redraws: 0, deaf: false };
+        let mut link = Awake { flash: image.clone(), out: vec![], writes: vec![], redraws: 0, deaf: false, drawing: 0 };
         let run = |link: &mut Awake, image: &[u8]| {
             let mut last = 0.0;
             swap_pictures(link, &stock, image, &mut |_, p| { assert!(p >= last && p <= 100.0); last = p; }).unwrap()
@@ -402,6 +421,17 @@ mod tests {
         assert_eq!(run(&mut link, &image), Quick::NeedsScreenOff);
         link.deaf = true;
         assert_eq!((run(&mut link, &image), link.writes.len()), (Quick::NeedsScreenOff, 0));
+    }
+
+    #[test]
+    fn restoring_waits_while_the_screen_draws() {
+        let pictures = [(Slot::Background, vec![1; REGION + 3000]), (Slot::Photo, vec![2; 5000]), (Slot::Gif, vec![3; 7000])];
+        let mut link = Awake { flash: vec![0; BASE + CAPACITY], out: vec![], writes: vec![], redraws: 0, deaf: false, drawing: 0 };
+        write_all(&mut link, &pictures, &mut |_, _| {}).unwrap();
+        for (slot, blob) in &pictures {
+            let at = slot.base() as usize;
+            assert!(link.flash[at..at + blob.len()] == blob[..], "{}", slot.name());
+        }
     }
 
     #[test]

@@ -26,11 +26,11 @@ const PLAIN_AT: usize = 0xA7_F000;
 pub const PLAIN_PAGES: [usize; 9] = [4, 8, 9, 10, 11, 14, 18, 21, 22];
 /// 알람 화면 두 개의 구성.
 const ALARM_AT: usize = PLAIN_AT + 0x800;
+const END: usize = 0xA8_0000;
 /// 전용 영역: 홈 버튼, 바로가기 버튼 12개. 이름과 아이콘을 바꾸면 여기만 달라진다.
 const HOME_AT: usize = BASE;
 const TILES_AT: usize = HOME_AT + home::BUDGET;
 const TILE_SIZE: usize = (TILE_W * TILE_H * 2) as usize;
-const FREE_END: usize = 0xAE_0000;
 
 const PANEL_ICON: usize = STOCK_ICONS + 1;
 /// 버튼 순서(0~9, `/`, `.`)대로 이어진 그림 번호의 처음.
@@ -255,7 +255,7 @@ fn with_menu(display: &[u8], home: &Home) -> Result<Vec<u8>> {
 pub fn prepare(data: &mut [u8], home: &Home) -> Result<()> {
     let table = u32_at(data, 0x30)?;
     ensure!(u32_at(data, 0x34)? == STOCK_ICONS, MISMATCH);
-    ensure!(data.get(TABLE_AT..FREE_END).is_some_and(|free| free.iter().all(|b| *b == 0)), MISMATCH);
+    ensure!(data.get(TABLE_AT..END).is_some_and(|free| free.iter().all(|b| *b == 0)), MISMATCH);
     ensure!(page(data, DECK_PAGE)?.iter().all(Vec::is_empty), MISMATCH);
 
     for bank in 0..2 {
@@ -293,7 +293,7 @@ pub fn prepare(data: &mut [u8], home: &Home) -> Result<()> {
     };
     place(RECORDS_AT, PANEL_AT, &[(HOME_PAGE * 12, display), (HOME_PAGE * 12 + 6, touch), (DECK_PAGE * 12, deck), (DECK_PAGE * 12 + 6, deck_touch)])?;
     let [set, run] = alarms;
-    place(ALARM_AT, BASE, &[(ALARM_PAGES[0] * 12, set?), (ALARM_PAGES[1] * 12, run?)])
+    place(ALARM_AT, END, &[(ALARM_PAGES[0] * 12, set?), (ALARM_PAGES[1] * 12, run?)])
 }
 
 /// 그림 표에 홈 버튼의 칸을 더한다. 언어마다의 표가 이어져 있어 뒤쪽을 민다.
@@ -372,7 +372,6 @@ pub fn patch(data: &mut [u8], theme: &Theme, home: &Home) -> Result<()> {
 }
 
 const _: () = {
-    assert!(TILES_AT + SLOTS * TILE_SIZE <= FREE_END);
+    assert!(TILES_AT + SLOTS * TILE_SIZE <= BASE + CAPACITY);
     assert!(TABLE_AT + 2 * ICONS * 12 <= RECORDS_AT);
-    assert!(FREE_END == BASE + CAPACITY);
 };

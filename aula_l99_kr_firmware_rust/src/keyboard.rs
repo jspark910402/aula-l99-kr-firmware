@@ -125,7 +125,7 @@ impl Keyboard {
         let mut report = [0; PACKET + 1];
         report[1..].copy_from_slice(data);
         let sent = unsafe { HidD_SetFeature(self.0, report.as_ptr().cast(), report.len() as u32) };
-        sleep(Duration::from_millis(35)); // 제조사 프로그램의 간격
+        sleep(Duration::from_millis(35));
         sent
     }
 
@@ -158,7 +158,7 @@ impl Keyboard {
 }
 
 /// 개발 중에 키보드를 건드리지 않고 화면만 볼 때 쓴다.
-fn offline() -> bool {
+pub fn offline() -> bool {
     cfg!(debug_assertions) && std::env::var_os("L99_OFFLINE").is_some()
 }
 
@@ -179,9 +179,11 @@ impl Keyboard {
             self.command(*request)?;
         }
         const FAILED: &str = "키보드에 값을 보내지 못했습니다.";
-        let (last, rest) = blocks.split_last().context(FAILED)?;
-        ensure!(rest.iter().all(|block| self.write(block)), FAILED);
-        self.exchange(last).context(FAILED)?;
+        // 제조사 프로그램은 묶음이 하나일 때만 답을 읽는다. 키 표처럼 여럿이면 끝까지 쓰기만 하고 확정한다.
+        match blocks {
+            [only] => { self.exchange(only).context(FAILED)?; }
+            _ => ensure!(blocks.iter().all(|block| self.write(block)), FAILED),
+        }
         self.command(command(COMMIT, 0))
     }
 }

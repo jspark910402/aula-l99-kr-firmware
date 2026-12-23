@@ -1,5 +1,5 @@
 //! 제조사 원본 화면과 저장 공간의 자리.
-use crate::{modern, settings::Settings};
+use crate::{modern, player, settings::Settings};
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
 use sha2::{Digest, Sha256};
@@ -9,8 +9,12 @@ use std::{fs::File, io::Read, ops::Range, path::Path};
 pub const STOCK: &str = "assets/stock-screen.zip";
 const STOCK_SHA: &str = "4cb3fa5c77eea973a2b62ca61873f071692694f4c9a1832507fe2c8c9ba582b4";
 const STOCK_SIZE: u64 = 127_599_044;
-/// 버튼과 홈 메뉴 그림의 자리. 원본에서 비어 있고, 저장 장치의 지우기 단위(128KB) 세 개에 딱 맞는다.
-pub const BASE: usize = 0xA8_0000;
+/// 이 프로그램이 제조사 원본에서 바꾸는 부분은 버튼 그림과 글자 그림을 빼고 모두 이 앞에 있다.
+pub const OURS: usize = 0xB8_0000;
+/// 버튼과 홈 메뉴 그림의 자리. 원본 화면 뒤의 빈 공간이고, 저장 장치의 지우기 단위(128KB) 세 개에 딱 맞는다.
+/// 화면 펌웨어는 켜져 있는 동안 0x04000000 뒤에만 쓰게 하므로, 여기 두면 화면을 끄지 않고 바꿀 수 있다.
+/// 저장 장치의 맨 끝은 불량 블록을 대신하는 자리라 멀리 떨어뜨렸다.
+pub const BASE: usize = 0x7A0_0000;
 pub const CAPACITY: usize = 3 * 0x2_0000;
 /// 사용자가 바꾸는 배경·사진 액자·GIF.
 pub const MEDIA: Range<usize> = 0x0400_0000..0x05B1_0000;
@@ -37,12 +41,14 @@ pub(crate) fn u32_at(data: &[u8], at: usize) -> Result<usize> {
     Ok(u32::from_le_bytes(bytes(data, at)?) as usize)
 }
 
+/// 제조사 원본 뒤에 빈 그림 자리를 붙여 돌려준다.
 pub fn read_stock(root: &Path) -> Result<Vec<u8>> {
     let path = root.join(STOCK);
     let file = File::open(&path).with_context(|| format!("제조사 원본 화면 파일이 없습니다: {}", path.display()))?;
     let mut data = Vec::with_capacity(STOCK_SIZE as usize);
     zip::ZipArchive::new(file)?.by_index(0)?.take(STOCK_SIZE + 1).read_to_end(&mut data)?;
     ensure!(sha256(&data) == STOCK_SHA, "제조사 원본 화면 파일이 아니거나 손상되었습니다: {}", path.display());
+    data.resize(BASE + CAPACITY, 0);
     Ok(data)
 }
 
@@ -50,6 +56,7 @@ pub fn read_stock(root: &Path) -> Result<Vec<u8>> {
 pub fn compose(root: &Path, settings: &Settings, pictures: &[RgbaImage]) -> Result<Vec<u8>> {
     let mut data = read_stock(root)?;
     modern::patch(&mut data, &settings.theme, &settings.layout)?;
+    player::install(&mut data, &settings.theme)?;
     modern::install(&mut data[BASE..BASE + CAPACITY], &settings.layout, pictures)?;
     Ok(data)
 }

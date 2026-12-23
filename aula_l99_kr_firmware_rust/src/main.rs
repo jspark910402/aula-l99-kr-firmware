@@ -12,12 +12,12 @@ use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
     cut::Cut,
-    live, monitor::Load, music, song, weather::{self, SKIES},
+    live, monitor::Load, music, title, weather::{self, SKIES},
     deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
 };
-use std::{cell::{Cell, OnceCell, RefCell}, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
+use std::{cell::{Cell, OnceCell, RefCell}, path::{Path, PathBuf}, sync::Arc, time::Instant};
 use ui::*;
 use windows::Win32::{
     Foundation::*, Graphics::Gdi::*,
@@ -74,7 +74,7 @@ const STATUS_ON: i32 = 170;
 const CITY: i32 = 171;
 const MUSIC_ON: i32 = 172;
 const MUSIC_COLOR: i32 = 173;
-const SONG: i32 = 174;
+const TITLE_ON: i32 = 174;
 const MACRO_NAME: i32 = 180;
 const RECORD: i32 = 181;
 const UNDO: i32 = 182;
@@ -160,9 +160,9 @@ const CONTROLS: [(i32, &[Page], &str, Area); 72] = [
     (KEY_MACRO, REMAP, "매크로", (540, 312, 104, 32)),
     (STATUS_ON, LIVE, "보내기", (758, 114, 90, 34)),
     (CITY, LIVE, "지역", (758, 188, 90, 34)),
-    (MUSIC_COLOR, LIVE, "막대 색", (660, 262, 90, 34)),
+    (MUSIC_COLOR, LIVE, "조명 색", (660, 262, 90, 34)),
     (MUSIC_ON, LIVE, "움직이기", (758, 262, 90, 34)),
-    (SONG, LIVE, "카드 만들기", (738, 336, 110, 34)),
+    (TITLE_ON, LIVE, "보여 주기", (758, 336, 90, 34)),
     (KEY_OFF, REMAP, "사용 안 함", (652, 312, 104, 32)),
     (KEY_DEFAULT, REMAP, "원래대로", (764, 312, 104, 32)),
     (KEY_IMPORT, REMAP, "AULA 설정 가져오기", (20, 734, 170, 38)),
@@ -239,7 +239,8 @@ enum Event {
     Launched(String, Result<()>),
     Tile(usize, u32, Result<RgbaImage>),
     Progress(String, f64),
-    Applied(Result<(isp::Outcome, Duration)>),
+    Quick(Result<panel::Quick>),
+    Applied(Result<isp::Outcome>),
     /// 업데이터를 열어도 된다.
     Prepared(Result<PathBuf>),
     UpdaterClosed,
@@ -250,8 +251,7 @@ enum Event {
     KeysSet(&'static str, Result<()>),
     Status(live::Report),
     Music(music::State),
-    /// 만든 노래 카드의 위치.
-    Song(Result<PathBuf>),
+    Title(title::State),
 }
 
 /// 작업 스레드에서 창으로 이벤트를 보낸다.
@@ -295,7 +295,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | MUSIC_COLOR | SONG | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | MUSIC_COLOR | TITLE_ON | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -366,6 +366,8 @@ struct App {
     music: RefCell<Option<live::Worker>>,
     tune: music::Tune,
     music_state: RefCell<Option<music::State>>,
+    title: RefCell<Option<live::Worker>>,
+    title_state: RefCell<Option<title::State>>,
     /// 보내고 있는 PC 상태와 마지막 결과.
     feed: RefCell<Option<live::Worker>>,
     report: RefCell<Option<live::Report>>,
@@ -700,39 +702,43 @@ impl App {
         if self.busy.get() || self.updater_open() {
             return;
         }
-        let wrong = self.model.borrow().rows.iter().position(|row| Target::parse(&row.target).is_err());
-        let note = wrong.map_or(String::new(), |slot| format!("\n\n숫자패드 {} 버튼은 실행 대상을 찾을 수 없어 눌러도 열리지 않습니다.", KEYS[slot]));
+        if !recover {
+            self.store();
+            self.disconnect();
+            let (root, settings) = (self.root.clone(), self.model.borrow().clone());
+            return self.begin("화면을 만들고 키보드를 확인하는 중입니다…", move |poster| Event::Quick(guarded(|| {
+                panel::quick(&root, &settings, &render_all(&root, &settings)?, &mut |stage, percent| {
+                    poster.send(Event::Progress(stage.into(), percent));
+                })
+            })));
+        }
         let kept = match keep::slots(&self.root) {
             slots if slots.is_empty() => String::new(),
             slots => format!(" 이 편집기로 넣은 그림({})은 끝난 뒤 다시 넣을 수 있습니다.", keep::names(&slots)),
         };
-        let choice = if recover {
-            ask(self.hwnd, "제조사 업데이터로 화면 전체를 다시 넣을까요?", &format!("키보드에 적용으로 고쳐지지 않을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.{kept}\n\n업데이터가 열리면 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끈 다음 Start를 누르세요. OK가 보일 때까지 케이블을 빼지 마세요.{note}"), &["업데이터 열기"])
-        } else {
-            ask(self.hwnd, "키보드 화면을 껐나요?", &format!("USB 모드에서 Fn+스페이스를 5초쯤 눌러 화면을 끄고, 몇 초 뒤 적용 시작을 누르세요. AULA 프로그램은 닫아 주세요.\n\n키보드와 다른 부분만 넣습니다. 넣어 둔 사진, GIF, 배경은 그대로입니다. 처음 넣을 때는 더 오래 걸립니다. 끝날 때까지 케이블을 빼지 마세요.{note}"), &["적용 시작"])
-        };
-        if choice.is_none() {
+        let text = format!("키보드에 적용으로 고쳐지지 않을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.{kept}\n\n업데이터가 열리면 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끈 다음 Start를 누르세요. OK가 보일 때까지 케이블을 빼지 마세요.{}", self.wrong_target());
+        if ask(self.hwnd, "제조사 업데이터로 화면 전체를 다시 넣을까요?", &text, &["업데이터 열기"]).is_none() {
             return;
         }
         self.store();
         self.disconnect();
-        if !recover {
-            return self.write_changes(false);
-        }
         let (root, settings) = (self.root.clone(), self.model.borrow().clone());
         self.begin("업데이터에 넣을 화면 파일을 만드는 중입니다…", move |_| {
             Event::Prepared(guarded(|| updater::prepare(&root, &settings, &render_all(&root, &settings)?)))
         });
     }
 
+    fn wrong_target(&self) -> String {
+        let wrong = self.model.borrow().rows.iter().position(|row| Target::parse(&row.target).is_err());
+        wrong.map_or(String::new(), |slot| format!("\n\n숫자패드 {} 버튼은 실행 대상을 찾을 수 없어 눌러도 열리지 않습니다.", KEYS[slot]))
+    }
+
     fn write_changes(&self, force: bool) {
         let (root, settings) = (self.root.clone(), self.model.borrow().clone());
         self.begin("화면을 만들고 키보드를 찾는 중입니다…", move |poster| Event::Applied(guarded(|| {
-            let started = Instant::now();
-            let outcome = isp::apply(&root, &settings, &render_all(&root, &settings)?, force, &mut |stage, percent| {
+            isp::apply(&root, &settings, &render_all(&root, &settings)?, force, &mut |stage, percent| {
                 poster.send(Event::Progress(stage.into(), percent));
-            })?;
-            Ok((outcome, started.elapsed()))
+            })
         })));
     }
 
@@ -1001,13 +1007,6 @@ impl App {
         self.set_status("아직 키보드에는 반영되지 않았습니다. 다 고른 뒤 키 설정 적용을 눌러 주세요.");
     }
 
-    fn bind_name(&self, bind: Bind) -> String {
-        match bind {
-            Bind::Macro(i) => self.model.borrow().macros.get(i as usize).map_or("지운 매크로".into(), |m| m.title(i as usize)),
-            _ => bind.name(),
-        }
-    }
-
     /// 고른 키에 묶을 매크로를 묻는다.
     fn choose_macro(&self) {
         let names: Vec<_> = self.model.borrow().macros.iter().enumerate().map(|(i, m)| m.title(i)).collect();
@@ -1141,15 +1140,7 @@ impl App {
 
     fn send_map(&self) {
         let (map, recorded) = { let m = self.model.borrow(); (m.keymap.clone(), m.macros.clone()) };
-        let list = map.iter().take(12).map(|(id, bind)| format!("  {} → {}", keymap::label(*id), self.bind_name(*bind))).collect::<Vec<_>>().join("\n");
-        let list = match map.len() {
-            0 => "  바꾼 키 없음 (모두 원래대로)".into(),
-            n if n > 12 => format!("{list}\n  … 외 {}개", n - 12),
-            _ => list,
-        };
-        let fn_note = if map.contains_key(&keymap::FN) { "\n\nFn 키를 바꾸면 Fn+스페이스 같은 Fn 조합이 안 될 수 있습니다. 화면을 끄고 하는 키보드에 적용을 쓰려면 Fn을 원래대로 돌려야 할 수 있습니다." } else { "" };
-        let text = format!("키보드의 키 설정 전체를 아래 목록으로 바꿉니다. AULA 프로그램에서 지정한 키와 매크로도 지워집니다.\n\n{list}{fn_note}\n\n유선(USB)으로 연결하고 AULA 프로그램을 닫은 뒤 확인을 눌러 주세요.");
-        if self.busy.get() || self.message("키 설정 적용", &text, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
+        if self.busy.get() {
             return;
         }
         self.begin("키 설정을 키보드에 보내는 중입니다…", move |_| Event::KeysSet("키", guarded(|| keyboard::set_keys(&map, &recorded))));
@@ -1180,27 +1171,27 @@ impl App {
     fn live_changed(&self) {
         if self.page.get() == Page::Live {
             self.redraw(CARD);
-            for id in [STATUS_ON, MUSIC_ON] {
+            for id in [STATUS_ON, MUSIC_ON, TITLE_ON] {
                 unsafe { let _ = InvalidateRect(Some(self.control(id)), None, false); }
             }
         }
     }
 
-    /// 지금 노래를 그림으로 만들어 화면 메뉴에 연다. 키보드에는 거기서 사용자가 넣는다.
-    fn make_song_card(&self) {
-        let (theme, poster) = (self.model.borrow().theme, self.poster());
-        self.set_status("재생 중인 노래를 찾는 중입니다…");
-        std::thread::spawn(move || poster.send(Event::Song(guarded(|| {
-            let path = std::env::temp_dir().join("노래 카드.png");
-            song::card(&song::playing()?, &theme)?.save(&path)?;
-            Ok(path)
-        }))));
+    /// 설정대로 노래 제목을 보내기 시작하거나 멈춘다.
+    fn show_title(&self) {
+        *self.title.borrow_mut() = None;
+        *self.title_state.borrow_mut() = None;
+        if self.model.borrow().live.title {
+            let poster = self.poster();
+            *self.title.borrow_mut() = Some(title::start(move |state| poster.send(Event::Title(state))));
+        }
+        self.live_changed();
     }
 
-    /// 막대 색과 되돌릴 조명을 알려 준다.
+    /// 조명 색과 되돌릴 조명을 알려 준다.
     fn tune(&self) {
         let model = self.model.borrow();
-        *self.tune.lock().unwrap() = (model.live.bars.min(music::COLORS.len() as u8 - 1), model.keys);
+        *self.tune.lock().unwrap() = (music::color(model.live.bars).1, model.keys);
     }
 
     fn play_bars(&self) {
@@ -1243,11 +1234,37 @@ impl App {
             }
             Event::Progress(stage, percent) => {
                 self.set_progress(percent);
-                self.set_status(format!("{stage} {percent:.0}%. 케이블을 빼지 마세요."));
+                // 0은 아직 시작하지 않고 기다리는 중이다.
+                self.set_status(if percent > 0.0 { format!("{stage} {percent:.0}%. 케이블을 빼지 마세요.") } else { format!("{stage}.") });
+            }
+            Event::Quick(result) => {
+                self.set_busy(false);
+                match result {
+                    Ok(panel::Quick::ScreenOff) => return self.write_changes(false),
+                    Ok(panel::Quick::NeedsScreenOff) => {
+                        self.show();
+                        let text = format!("배열이나 테마처럼 화면이 켜진 동안에는 바꿀 수 없는 부분이 있습니다.\n\n적용 시작을 누른 다음, USB 모드에서 Fn+스페이스를 5초쯤 눌러 화면을 끄세요. 꺼지면 저절로 시작합니다. AULA 프로그램은 닫아 주세요.\n\n키보드와 다른 부분만 넣습니다. 넣어 둔 사진, GIF, 배경은 그대로입니다. 끝날 때까지 케이블을 빼지 마세요.{}", self.wrong_target());
+                        if ask(self.hwnd, "이번에는 화면을 꺼야 합니다", &text, &["적용 시작"]).is_some() {
+                            return self.write_changes(false);
+                        }
+                        self.set_status("키보드에 적용하지 않았습니다. 키보드는 그대로입니다.");
+                    }
+                    Ok(done) => {
+                        self.set_progress(100.0);
+                        self.set_status(if done == panel::Quick::AlreadySame { "키보드에 이미 같은 화면이 들어 있습니다." } else { "버튼을 바꿨습니다. 바로 보이지 않으면 키보드에서 다른 화면에 갔다 오세요." });
+                        self.show();
+                    }
+                    Err(e) => {
+                        self.set_status("키보드에 적용하지 못했습니다.");
+                        self.show();
+                        self.error("키보드에 적용하지 못했습니다", &e);
+                    }
+                }
+                self.connect();
             }
             Event::Applied(result) => {
                 self.set_busy(false);
-                if let Ok((isp::Outcome::VeryDifferent(bytes), _)) = result {
+                if let Ok(isp::Outcome::VeryDifferent(bytes)) = result {
                     self.show();
                     // 제조사 업데이터는 127.6MB에 10분쯤 걸린다.
                     let text = format!("키보드에 든 화면이 L99의 화면과 많이 다릅니다. 아직 아무것도 바꾸지 않았습니다.\n\nAULA L99가 맞을 때만 계속하세요. {}MB를 넣고 {}분쯤 걸립니다. 넣어 둔 사진, GIF, 배경은 그대로입니다. 끝날 때까지 케이블을 빼지 마세요.", bytes / 1_000_000, (bytes / 12_760_000).max(1) + 1);
@@ -1259,11 +1276,11 @@ impl App {
                 }
                 self.connect();
                 match result {
-                    Ok((outcome, time)) => {
+                    Ok(outcome) => {
                         self.set_progress(100.0);
                         self.set_status(match outcome {
-                            isp::Outcome::Written(bytes) => format!("바뀐 {:.1}MB를 넣고 내용까지 확인했습니다({}초). 키보드를 껐다 켜세요.", bytes as f64 / 1e6, time.as_secs()),
-                            _ => "키보드에 이미 같은 화면이 들어 있습니다.".into(),
+                            isp::Outcome::Written(bytes) => format!("바뀐 {:.1}MB를 넣고 내용까지 확인했습니다. 케이블을 뺐다 끼우면 새 화면이 나옵니다.", bytes as f64 / 1e6),
+                            _ => "키보드에 이미 같은 화면이 들어 있습니다. 케이블을 뺐다 끼우면 화면이 켜집니다.".into(),
                         });
                         self.show();
                     }
@@ -1324,6 +1341,16 @@ impl App {
             }
             Event::KeysSet(what, result) => {
                 self.set_busy(false);
+                if what == "키" {
+                    // 창에는 결과만 띄우고 이유는 아래쪽에 적는다.
+                    let (status, text, style) = match result {
+                        Ok(()) => ("키 설정을 키보드에 보냈습니다.".into(), "변경됐습니다.", MB_ICONINFORMATION),
+                        Err(e) => (format!("{e:#}"), "실패했습니다.", MB_ICONERROR),
+                    };
+                    self.set_status(status);
+                    self.message("키 설정", text, style);
+                    return;
+                }
                 match result {
                     Ok(()) => self.set_status(format!("{what} 설정을 키보드에 적용했습니다.")),
                     Err(e) => {
@@ -1345,13 +1372,12 @@ impl App {
                     self.live_changed();
                 }
             }
-            Event::Song(Ok(path)) => {
-                self.media_slot.set(Slot::Photo);
-                self.fit.set(Fit::Fill);
-                self.show_page(Page::Screen);
-                self.open_media(path);
+            Event::Title(state) => {
+                if self.title.borrow().is_some() {
+                    *self.title_state.borrow_mut() = Some(state);
+                    self.live_changed();
+                }
             }
-            Event::Song(Err(e)) => self.set_status(format!("{e:#}")),
             Event::UpdaterClosed => {
                 self.updater.set(false);
                 keyboard::pause(self.busy.get());
@@ -1404,9 +1430,9 @@ impl App {
             return;
         }
         self.disconnect();
-        // 멈춘 막대와 음악 조명이 키보드에 남지 않게 한다.
-        if let Some(music) = self.music.borrow_mut().take() {
-            music.finish();
+        // 멈춘 막대와 음악 조명, 지난 노래의 제목이 키보드에 남지 않게 한다.
+        for worker in [self.music.borrow_mut().take(), self.title.borrow_mut().take()].into_iter().flatten() {
+            worker.finish();
         }
         tray(self.hwnd, WM_TRAY, false);
         unsafe { let _ = DestroyWindow(self.hwnd); }
@@ -1515,10 +1541,15 @@ impl App {
                 self.play_bars();
                 self.set_status(if on { "키보드 홈에서 음악을 누르면 막대가 보입니다. 움직이는 동안 키보드 조명도 음악에 맞춰 바뀝니다." } else { "막대를 멈추고 조명을 되돌립니다." });
             }
-            SONG => self.make_song_card(),
-            MUSIC_COLOR => tray_menu(self.hwnd, &(BAR_COLORS..).zip(music::COLORS).collect::<Vec<_>>()),
+            TITLE_ON => {
+                let on = !self.model.borrow().live.title;
+                self.model.borrow_mut().live.title = on;
+                self.show_title();
+                self.set_status(if on { "키보드 홈에서 음악을 누르면 제목이 보입니다. 보이지 않으면 바로가기의 키보드에 적용을 한 번 해 주세요." } else { "제목 보여 주기를 껐습니다." });
+            }
+            MUSIC_COLOR => tray_menu(self.hwnd, &(BAR_COLORS..).zip(music::COLORS.map(|c| c.0)).collect::<Vec<_>>()),
             _ if (BAR_COLORS..BAR_COLORS + music::COLORS.len() as i32).contains(&id) => {
-                self.model.borrow_mut().live.bars = (id - BAR_COLORS) as u8;
+                self.model.borrow_mut().live.bars = music::COLORS[(id - BAR_COLORS) as usize].1;
                 self.tune();
                 self.live_changed();
             }
@@ -1804,7 +1835,12 @@ impl App {
             let color = if self.key_bind() == Some(spot.bind) { [30, 26, 10] } else { FG };
             theme.text(dc, Font::Small, color, (x - 2, y, w + 4, h), spot.label(), DT_CENTER);
         }
-        theme.text(dc, Font::Small, MUTED, (20, 666, 350, 62), "키보드의 현재 키 설정은 읽어 올 수 없습니다. 적용하면 이 화면의 내용으로 모두 바뀌고, AULA 프로그램을 켜면 그쪽 설정으로 다시 바뀔 수 있습니다.", DT_WORDBREAK);
+        let note = if self.model.borrow().keymap.contains_key(&keymap::FN) {
+            "Fn 키를 바꾸면 Fn+스페이스 같은 Fn 조합이 안 될 수 있습니다. 키보드에 적용을 쓰려면 Fn을 원래대로 돌려야 할 수 있습니다."
+        } else {
+            "적용하면 키보드의 키 설정과 매크로가 모두 이 화면의 내용으로 바뀝니다. AULA 프로그램을 켜면 그쪽 설정으로 다시 바뀔 수 있습니다."
+        };
+        theme.text(dc, Font::Small, MUTED, (20, 666, 350, 62), note, DT_WORDBREAK);
     }
 
     fn paint_macro(&self, dc: HDC) {
@@ -1875,16 +1911,22 @@ impl App {
             Some(Ok(w)) => (format!("{} {}℃ (최고 {} · 최저 {}) · 습도 {}%", SKIES[w.sky as usize], w.now, w.high, w.low, w.humidity), GREEN),
         };
         theme.text(dc, Font::Small, color, (416, 216, 330, 36), &text, DT_WORDBREAK);
-        theme.text(dc, Font::Bold, FG, (416, 264, 236, 24), &format!("음악 막대 · {}", music::COLORS.get(live.bars as usize).unwrap_or(&music::COLORS[0])), DT_LEFT);
+        theme.text(dc, Font::Bold, FG, (416, 264, 236, 24), &format!("음악 막대 · 조명 {}", music::color(live.bars).0), DT_LEFT);
         let (text, color) = match self.music_state.borrow().as_ref() {
             _ if !live.music => ("꺼져 있습니다".into(), MUTED),
             None | Some(music::State::Waiting) => ("PC에서 소리가 나기를 기다립니다".into(), MUTED),
             Some(music::State::Playing) => ("소리에 맞춰 움직이고 있습니다".into(), GREEN),
-            Some(music::State::Failed(e)) => (e.clone(), ACCENT),
+            Some(music::State::Stuck(e) | music::State::Failed(e)) => (e.clone(), ACCENT),
         };
         theme.text(dc, Font::Small, color, (416, 290, 236, 36), &text, DT_WORDBREAK);
-        theme.text(dc, Font::Bold, FG, (416, 338, 310, 24), "노래 카드", DT_LEFT);
-        theme.text(dc, Font::Small, MUTED, (416, 364, 316, 32), "지금 노래의 제목과 앨범 그림을 사진 액자에", DT_LEFT);
+        theme.text(dc, Font::Bold, FG, (416, 338, 310, 24), "노래 제목", DT_LEFT);
+        let (text, color) = match self.title_state.borrow().as_ref() {
+            _ if !live.title => ("음악 화면에 지금 노래의 제목과 가수를 보여 줍니다".into(), MUTED),
+            None | Some(title::State::Waiting) => ("노래가 나오기를 기다립니다".into(), MUTED),
+            Some(title::State::Showing(name)) => (name.clone(), GREEN),
+            Some(title::State::Failed(e)) => (e.clone(), ACCENT),
+        };
+        theme.text(dc, Font::Small, color, (416, 364, 330, 36), &text, DT_WORDBREAK);
         theme.text(dc, Font::Small, MUTED, (396, 404, 472, 54), "유선(USB) 연결이고 편집기가 켜져 있는 동안에만 보냅니다. 키보드는 영하의 기온을 표시하지 못해 0으로 나옵니다. AULA 프로그램과 함께 쓰면 값이 서로 바뀝니다. 날씨 제공: Open-Meteo.com", DT_WORDBREAK);
         match view {
             Ok(view) => blit(dc, &view, theme.rect(SCREEN)),
@@ -1982,6 +2024,7 @@ impl App {
                 _ if (PLAY..PLAY + PLAYS.len() as i32).contains(&id) => self.model.borrow().macros.get(self.macro_at.get()).is_some_and(|m| m.play == PLAYS[(id - PLAY) as usize].0),
                 STATUS_ON => self.model.borrow().live.status,
                 MUSIC_ON => self.model.borrow().live.music,
+                TITLE_ON => self.model.borrow().live.title,
                 EFFECT..SEND_LIGHT => self.key_selected(id),
                 _ if (COLUMN..COLUMN + 3).contains(&id) => self.model.borrow().layout.columns == COLUMNS[(id - COLUMN) as usize],
                 _ if (BAR_BUTTON..BAR_BUTTON + 4).contains(&id) => self.model.borrow().layout.bar[(id - BAR_BUTTON) as usize],
@@ -2264,6 +2307,8 @@ fn run() -> Result<()> {
             music: RefCell::new(None),
             tune: music::Tune::default(),
             music_state: RefCell::new(None),
+            title: RefCell::new(None),
+            title_state: RefCell::new(None),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         APP.with(|cell| { let _ = cell.set(app); });
@@ -2281,6 +2326,7 @@ fn run() -> Result<()> {
             app.connect();
             app.feed();
             app.play_bars();
+            app.show_title();
             DragAcceptFiles(hwnd, true);
             let poster = app.poster();
             instance.on_call(move || poster.send(Event::Show));

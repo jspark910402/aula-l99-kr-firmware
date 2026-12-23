@@ -85,6 +85,66 @@ pub fn draw_line(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: [u8;
     Ok(())
 }
 
+/// 글자마다 (w, h) 칸에 따로 그려 밝기만 차례로 돌려준다. 많은 글자를 한꺼번에 그릴 때 쓴다.
+/// 글꼴에 든 거친 비트맵을 피하고 매끄럽도록 크게 그린 뒤 줄인다. `base`는 칸 위에서 글자 밑줄까지다.
+/// `fit`이면 보이는 부분을 가운데에 놓고, 칸보다 넓은 글자는 좁힌다.
+pub fn draw_each(face: &str, height: i32, chars: &[char], (w, h): (usize, usize), base: usize, fit: bool) -> Result<Vec<u8>> {
+    const SHEET: usize = 256;
+    const BIG: usize = 4;
+    let (wide_w, tall) = (w * BIG * 3, h * BIG);
+    let mut out = Vec::with_capacity(chars.len() * w * h);
+    for part in chars.chunks(SHEET) {
+        // SAFETY: 만든 GDI 개체는 모두 아래에서 해제하고, bits는 DIB가 살아 있는 동안만 읽는다.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO { bmiHeader: dib_header(wide_w as i32, (tall * SHEET) as i32), ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+            if let Ok(bitmap) = &bitmap {
+                let face = wide(face);
+                let font = CreateFontW(-height * BIG as i32, 0, 0, 0, 700, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                    CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, PCWSTR(face.as_ptr()));
+                let (old, previous) = (SelectObject(dc, (*bitmap).into()), SelectObject(dc, font.into()));
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0xff_ffff));
+                SetTextAlign(dc, TEXT_ALIGN_OPTIONS(TA_CENTER.0 | TA_BASELINE.0));
+                for (i, c) in part.iter().enumerate() {
+                    let units: Vec<u16> = c.to_string().encode_utf16().collect();
+                    let top = (i * tall) as i32;
+                    let slot = RECT { left: 0, top, right: wide_w as i32, bottom: top + tall as i32 };
+                    let _ = ExtTextOutW(dc, wide_w as i32 / 2, top + (base * BIG) as i32, ETO_CLIPPED, Some(&slot), PCWSTR(units.as_ptr()), units.len() as u32, None);
+                }
+                let _ = GdiFlush();
+                let pixels = std::slice::from_raw_parts(bits as *const u8, wide_w * tall * part.len() * 4);
+                for one in pixels.chunks_exact(wide_w * tall * 4) {
+                    let (mut middle, mut step) = (wide_w as f32 / 2.0, 1.0);
+                    if fit {
+                        let inked = |x: &usize| (0..tall).any(|y| one[(y * wide_w + x) * 4 + 1] > 40);
+                        if let (Some(from), Some(to)) = ((0..wide_w).find(inked), (0..wide_w).rfind(inked)) {
+                            middle = (from + to + 1) as f32 / 2.0;
+                            step = ((to + 1 - from) as f32 / (w * BIG - BIG / 2) as f32).max(1.0);
+                        }
+                    }
+                    let column = |x: usize| (middle + (x as f32 + 0.5 - (w * BIG) as f32 / 2.0) * step) as usize;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let sum: usize = (0..BIG * BIG).map(|i| one[((y * BIG + i / BIG) * wide_w + column(x * BIG + i % BIG)) * 4 + 1] as usize).sum();
+                            out.push((sum / (BIG * BIG)) as u8);
+                        }
+                    }
+                }
+                SelectObject(dc, previous);
+                SelectObject(dc, old);
+                let _ = DeleteObject(font.into());
+                let _ = DeleteObject((*bitmap).into());
+            }
+            let _ = DeleteDC(dc);
+            bitmap?;
+        }
+    }
+    Ok(out)
+}
+
 /// 위에서 아래로 저장되는 32비트 DIB.
 pub fn dib_header(w: i32, h: i32) -> BITMAPINFOHEADER {
     BITMAPINFOHEADER {

@@ -392,7 +392,7 @@ for i, en, ko, x in ((135, 'Left', '왼쪽', 100), (137, 'Right', '오른쪽', 2
 bar = icon(560); im = blank(247, 67)
 for x, cx in ((35, 38), (123, 108), (211, 178)): shape(im, (x - 26, 8, 52, 50), 16, CARD); center(im, scaled(glyph(bar.crop((cx - 18, 15, cx + 18, 51)), YELLOW), 27), x, 33)
 both(207, im)
-for i in (208, 209, 210, 211): both(i, tint(icon(i), WHITE if i == 211 else YELLOW))
+for i in (208, 209, 210, 211): both(i, tint(icon(i), YELLOW))
 
 # ── 홈 화면의 타이머 막대 ───────────────────────────────
 for i, color in ((561, YELLOW), (562, CYAN)):

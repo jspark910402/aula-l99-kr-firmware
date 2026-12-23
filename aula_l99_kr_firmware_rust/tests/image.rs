@@ -1,5 +1,5 @@
 //! 제조사 원본 화면으로 새 디자인이 바꾸는 범위와 결과를 확인한다.
-use l99::{home::{self, Home}, media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, theme::{self, Theme}, updater};
+use l99::{home::{self, Home}, media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, player::{self, GLYPHS}, theme::{self, Theme}, title, updater};
 use std::{fs, path::PathBuf, sync::LazyLock};
 
 /// 늘려서 옮긴 그림 표와 언어마다의 그림 수.
@@ -280,7 +280,7 @@ fn modern_page_is_well_formed() {
                 } else {
                     assert_eq!(bytes, (size[0] as usize * size[1] as usize * 2) | 2 << 24);
                 }
-                assert!(addr >= 0xA44000 && addr + (bytes & 0xff_ffff) <= 0xAE0000 && addr % 4 == 0);
+                assert!((addr == 0xA44000 || addr >= BASE && addr + (bytes & 0xff_ffff) <= BASE + CAPACITY) && addr % 4 == 0);
                 assert!(v[1] + size[0] <= 320 && v[2] + size[1] <= 480);
                 cards.push((v[1], v[2], size[0], size[1], addr));
             }
@@ -397,5 +397,79 @@ fn themes_only_change_colors() {
                 assert!(image[row..row + 12] == plain[row..row + 12], "배경 {page}");
             }
         }
+    }
+}
+
+/// 새 음악 화면에 글자 칸과 막대가 더해지고, 그 밖의 그림과 화면은 그대로다.
+#[test]
+fn music_screen_is_added() {
+    let mut before = ORIGINAL.clone();
+    modern::patch(&mut before, &Theme::default(), &Home::default()).unwrap();
+    let mut image = before.clone();
+    player::install(&mut image, &Theme::default()).unwrap();
+    let (pages, backs, table, total) = (u32_at(&image, 8), u32_at(&image, 0x20), u32_at(&image, 0x30), u32_at(&image, 0x34));
+    let home = u32_at(&before, PAGES + 12 + 6);
+    let touches = list(&before, PAGES + 12 + 6).len();
+    for range in [0..8, 0x10..0x20, 0x28..0x30, 0x38..home, home + touches..table, 0xB8_0000..GLYPHS.start, GLYPHS.end..image.len()] {
+        assert!(image[range.clone()] == before[range.clone()], "{range:x?}");
+    }
+    assert!([GLYPHS.start, GLYPHS.end].iter().all(|at| at.is_multiple_of(0x2_0000)));
+    for bank in 0..2 {
+        let (from, to) = (TABLE + bank * ICONS * 12, table + bank * total * 12);
+        assert!(image[to..to + ICONS * 12] == before[from..from + ICONS * 12]);
+        for icon in ICONS..total {
+            let (at, len, ..) = picture(&image, to + icon * 12).unwrap();
+            assert!(GLYPHS.contains(&at) && at + len <= GLYPHS.end || at > table && at + len <= pages, "{icon}");
+        }
+    }
+    // 목록이 한 줄씩 길어지고 앞의 줄은 그대로다. 홈의 음악 버튼만 새 화면을 연다.
+    assert_eq!((u32_at(&image, 12), u32_at(&image, 0x24), player::PAGE), (31, 31, 30));
+    assert!(image[pages..pages + 360] == before[PAGES..PAGES + 360]);
+    let old = u32_at(&before, 0x20);
+    assert!(image[backs..backs + 360] == before[old..old + 360] && image[backs + 360..backs + 372] == before[old + 18 * 12..old + 19 * 12]);
+    let changed: Vec<_> = list(&before, PAGES + 18).chunks_exact(19).zip(list(&image, pages + 18).chunks_exact(19)).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!((&changed[0].0[..17], &changed[0].0[17..], &changed[0].1[17..]), (&changed[0].1[..17], &[18, 0][..], &[30, 0][..]));
+
+    // 원래 요소 뒤에 칸과 막대가 붙고, 재생·소리 버튼을 가리지 않는다. 누르는 자리는 원래 화면과 같다.
+    let (stock, new) = (list(&before, PAGES + 18 * 12), list(&image, pages + 360));
+    assert!(new.starts_with(stock) && new.len() <= 3072);
+    assert!(list(&image, pages + 366) == list(&before, PAGES + 18 * 12 + 6));
+    let cells: Vec<_> = new[stock.len()..].chunks_exact(19).map(|e| u16s(&e[5..])).collect();
+    assert_eq!(cells.len(), title::CELLS + player::LEVELS);
+    for c in &cells {
+        let size = |icon: u16| { let (.., w, h) = picture(&image, table + icon as usize * 12).unwrap(); (w, h) };
+        let (w, h) = size(c[3]);
+        assert!((c[3]..=c[3] + c[6]).all(|icon| size(icon) == (w, h)), "바꿔 그리는 그림은 크기가 같다");
+        assert!(c[1] + w <= 320 && c[2] + h <= 480, "{c:?}");
+        assert!(c[2] >= 72 && c[2] + h <= 124 || c[2] >= 266 && c[2] + h <= 302 || c[2] >= 308, "{c:?}");
+    }
+    if let Ok(path) = std::env::var("L99_TITLE") {
+        let mut whole = image::RgbaImage::new(960, 480);
+        for (n, (accent, background)) in [(0, 0), (3, 4), (5, 2)].into_iter().enumerate() {
+            let theme = Theme { accent: theme::ACCENTS[accent], card: theme::CARDS[0], background: theme::BACKGROUNDS[background] };
+            let mut image = before.clone();
+            player::install(&mut image, &theme).unwrap();
+            let mut im = theme.image("music").unwrap();
+            let mut values = vec![];
+            for line in [["밤편지", "아이유", ""], ["아주 길어서 한 줄에는 다", "들어가지 않는 노래 제목", "가수 이름 (Feat. Someone)"], ["Through the Night", "愛してる 뷁 홇 0123", ""]][n] {
+                let width: usize = line.chars().map(|c| title::code(c).1).sum();
+                let start = values.len();
+                values.resize(start + (title::ROW - width) / 2, 0);
+                for c in line.chars() {
+                    let (code, size) = title::code(c);
+                    values.extend((0..size as u16).map(|half| if code > 0 { code + half } else { 0 }));
+                }
+                values.resize(start + title::ROW, 0);
+            }
+            values.extend(player::heights(&[5, 12, 40, 62, 90, 100, 82, 60, 30, 24, 44, 20, 12, 8, 25, 10, 0]));
+            for (c, value) in cells.iter().zip(values) {
+                let row = table + (c[3] + value) as usize * 12;
+                let (at, len, w, h) = picture(&image, row).unwrap();
+                pixels::over(&mut im, &pixels::decode(&image[at..at + len], w as u32, h as u32), c[1] as u32, c[2] as u32);
+            }
+            pixels::over(&mut whole, &im, n as u32 * 320, 0);
+        }
+        whole.save(path).unwrap();
     }
 }

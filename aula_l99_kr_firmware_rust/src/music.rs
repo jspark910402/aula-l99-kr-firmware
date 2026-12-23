@@ -1,15 +1,23 @@
-//! PC에서 나는 소리를 듣고 키보드 음악 화면의 막대를 움직인다.
+//! PC에서 나는 소리를 듣고 키보드 음악 화면의 막대와 조명을 움직인다.
 //!
 //! 키보드는 막대 높이만 받으므로 소리를 나누는 일은 여기서 한다. 소리는 어디에도 저장하지 않는다.
-use crate::{keyboard::{self, Bars}, live::{Stop, Worker}, settings::Keys};
+use crate::{keyboard::{self, Bars}, live::{Stop, Worker}, player, settings::Keys};
 use anyhow::{Context, Result};
-use std::{f32::consts::PI, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{f32::consts::PI, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant}};
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
 /// 화면에 보이는 막대 수.
 pub const BARS: usize = 17;
-/// 막대 색. 순서가 곧 보내는 값이다.
-pub const COLORS: [&str; 11] = ["초록·노랑·빨강", "무지개", "거꾸로 무지개", "그러데이션", "색 순환", "흰색", "빨강", "주황", "노랑", "초록", "파랑"];
+/// 막대가 움직이는 동안의 조명 색과 보내는 값. 화면의 막대는 테마 색으로 따로 그린다(`player`).
+///
+/// 이름은 제조사 프로그램의 것이 아니라 키보드에서 실제로 보이는 색이다. 제조사 목록의 0(초록·노랑·빨강),
+/// 2(거꾸로 무지개), 5(흰색)는 켜지지 않고 9(초록)는 8(노랑)과 똑같이 주황으로 보여 뺐다.
+pub const COLORS: [(&str, u8); 7] = [("무지개", 1), ("그러데이션", 3), ("색 순환", 4), ("분홍", 6), ("빨강", 7), ("주황", 8), ("파랑", 10)];
+
+/// 고른 색의 이름과 값. 지금은 없는 값이 저장되어 있으면 색 순환으로 본다.
+pub fn color(value: u8) -> (&'static str, u8) {
+    *COLORS.iter().find(|c| c.1 == value).unwrap_or(&COLORS[2])
+}
 
 const RATE: usize = 48_000;
 const WINDOW: usize = 2048;
@@ -29,7 +37,13 @@ const RETRY: Duration = Duration::from_secs(5);
 pub type Tune = Arc<Mutex<(u8, Keys)>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum State { Playing, Waiting, Failed(String) }
+pub enum State {
+    Playing,
+    /// 조명은 움직이지만 화면이 막대를 받지 못한다.
+    Stuck(String),
+    Waiting,
+    Failed(String),
+}
 
 /// 길이가 2의 거듭제곱인 자료의 주파수 크기(앞 절반).
 fn spectrum(samples: &[f32]) -> Vec<f32> {
@@ -160,11 +174,53 @@ pub fn start(tune: Tune, report: impl Fn(State) + Send + 'static) -> Worker {
     })
 }
 
+/// 화면의 막대. 화면이 그리는 속도에 맞추느라 기다려도 조명은 계속 움직이도록 따로 보낸다.
+struct Screen { levels: Arc<Mutex<[u8; BARS]>>, trouble: Arc<Mutex<Option<String>>>, worker: Worker }
+impl Screen {
+    /// 화면은 바뀐 토막을 다시 그리는 동안 다음 값을 받지 못하므로 조명보다 느리게 보낸다.
+    const PACE: Duration = Duration::from_millis(100);
+    const RETRY: Duration = Duration::from_secs(10);
+
+    fn start() -> Self {
+        let (levels, trouble) = (Arc::new(Mutex::new([0; BARS])), Arc::new(Mutex::new(None)));
+        let (heard, told) = (levels.clone(), trouble.clone());
+        let worker = Worker::start(move |stop| {
+            let (mut shown, mut pause) = (None, Duration::ZERO);
+            while stop.wait(pause) {
+                pause = Self::PACE;
+                let heights = player::heights(&lock(&heard));
+                if shown == Some(heights) {
+                    continue;
+                }
+                let sent = player::show_bars(&heights);
+                shown = matches!(sent, Ok(true)).then_some(heights);
+                *lock(&told) = sent.err().map(|e| {
+                    pause = Self::RETRY;
+                    format!("{e:#}")
+                });
+            }
+            if lock(&told).is_none() {
+                let _ = player::show_bars(&player::heights(&[0; BARS]));
+            }
+            player::release();
+        });
+        Self { levels, trouble, worker }
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn play(stop: &Stop, tune: &Tune, tell: &mut impl FnMut(State)) -> Result<()> {
     let ear = Ear::open()?;
-    let tuned = || *tune.lock().unwrap_or_else(|e| e.into_inner());
-    let finish = |bars: Bars| { let (color, keys) = tuned(); bars.finish(color, &keys) };
-    let mut bars: Option<Bars> = None;
+    let tuned = || *lock(tune);
+    let finish = |(bars, screen): (Bars, Screen)| {
+        let (color, keys) = tuned();
+        bars.finish(color, &keys);
+        screen.worker.finish();
+    };
+    let mut bars: Option<(Bars, Screen)> = None;
     let (mut sound, mut shown) = (vec![0.0; WINDOW], [0; BARS]);
     let (mut heard, mut checked) = (Instant::now(), Instant::now());
     tell(State::Waiting);
@@ -204,12 +260,13 @@ fn play(stop: &Stop, tune: &Tune, tell: &mut impl FnMut(State)) -> Result<()> {
             continue;
         }
         if bars.is_none() {
-            bars = Some(Bars::open()?);
+            bars = Some((Bars::open()?, Screen::start()));
         }
-        if let Some(bars) = &bars {
+        if let Some((bars, screen)) = &bars {
+            *lock(&screen.levels) = shown;
             bars.send(tuned().0, &shown)?;
+            tell(lock(&screen.trouble).clone().map_or(State::Playing, State::Stuck));
         }
-        tell(State::Playing);
     };
     if let Some(bars) = bars {
         finish(bars);

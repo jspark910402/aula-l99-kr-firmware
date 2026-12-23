@@ -13,12 +13,14 @@ pub struct Live {
     pub city: Option<String>,
     /// 음악 막대를 움직이는가.
     pub music: bool,
-    /// 막대 색. `music::COLORS`의 몇 번째인가.
+    /// 막대가 움직이는 동안의 조명 색. `music::COLORS`에 있는 값이다.
     pub bars: u8,
+    /// 노래 제목을 보여 주는가.
+    pub title: bool,
 }
 impl Default for Live {
     fn default() -> Self {
-        Self { status: false, city: None, music: false, bars: 4 } // 제조사 프로그램의 처음 색
+        Self { status: false, city: None, music: false, bars: 4, title: false } // 4는 제조사 프로그램의 처음 색
     }
 }
 

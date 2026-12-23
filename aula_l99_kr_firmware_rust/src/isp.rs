@@ -12,7 +12,7 @@
 //! | `6C` | 주소, 0과 1을 번갈아, 길이, 내용, 이 명령의 CRC | `7C`, 결과(1 이하면 성공) |
 //!
 //! 숫자는 모두 리틀 엔디언이고 CRC는 `layout::crc`다.
-use crate::{layout::{self, BASE, CAPACITY, MEDIA, crc}, serial::{Channel, Port, Progress}, settings::Settings};
+use crate::{layout::{self, BASE, CAPACITY, MEDIA, OURS, crc}, player::GLYPHS, serial::{Channel, Port, Progress}, settings::Settings};
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use std::{ops::Range, path::Path, time::{Duration, Instant, SystemTime}};
@@ -23,10 +23,12 @@ const CONTROLLERS: [u32; 2] = [0x1971_168A, 0x1971_168B];
 const FLASH: u32 = 0x00EF_AA21;
 const PAGE: usize = 2048;
 const BLOCK: usize = 0x2_0000;
-/// 이 프로그램이 제조사 원본에서 바꾸는 부분은 모두 이 앞에 있다.
-const OURS: usize = BASE + CAPACITY;
+const PICTURES: Range<usize> = BASE..BASE + CAPACITY;
 /// `OURS` 뒤가 원본과 이보다 많이 다르면 L99가 아닐 수 있어 먼저 묻는다.
 const MANY: usize = 16 << 20;
+
+/// 사용자가 화면을 끌 때까지 기다리는 시간.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 struct Isp<C>(C);
 
@@ -36,7 +38,7 @@ impl<C: Channel> Isp<C> {
         let mut isp = Self(channel);
         isp.0.clear()?;
         for step in [0x30, 0x32] {
-            isp.greet(step)?;
+            isp.greet(step, Duration::from_secs(4))?;
         }
         // 업데이터처럼 첫 자리에서 못 찾으면 둘째 자리를 본다.
         if isp.flash_id(0).ok() != Some(FLASH) {
@@ -46,12 +48,17 @@ impl<C: Channel> Isp<C> {
         Ok(isp)
     }
 
-    fn greet(&mut self, step: u8) -> Result<()> {
+    /// 화면이 꺼져 명령을 받을 수 있는가.
+    fn ready(&mut self) -> bool {
+        self.0.clear().is_ok() && self.greet(0x30, Duration::from_millis(700)).is_ok()
+    }
+
+    fn greet(&mut self, step: u8, wait: Duration) -> Result<()> {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as u32;
         let hello = [&[0x4b, step, b'L', b'T'][..], &now.to_le_bytes()].concat();
         let mut command = sealed(hello.clone());
         command.extend([0xe8, 0x17, 0, 0, 0x08]);
-        let reply = self.ask(&command, 0x4b, Duration::from_secs(4))?;
+        let reply = self.ask(&command, 0x4b, wait)?;
         let known = CONTROLLERS.iter().any(|id| crc(&[&hello, &id.to_le_bytes()[..], b"POTL"].concat()) == word(&reply, 1));
         ensure!(known, "L99 화면이 아닌 장치가 응답해 멈췄습니다. 바뀐 것은 없습니다.");
         Ok(())
@@ -171,14 +178,24 @@ fn changed<C: Channel>(isp: &mut Isp<C>, image: &[u8], area: Range<usize>, progr
 /// 하나 예외로 `MEDIA`의 끝은 블록 중간이다. 다른 프로그램으로 아주 긴 GIF를 넣어 그 블록의 화면
 /// 데이터까지 덮였으면, 블록을 통째로 되돌리면서 GIF의 끝 64KB도 지워진다.
 fn update<C: Channel>(isp: &mut Isp<C>, image: &[u8], force: bool, progress: Progress) -> Result<Outcome> {
-    let mut places = changed(isp, image, 0..OURS, &mut |x| progress("바뀐 부분 찾는 중", x * 20.0))?;
+    // 그림을 먼저 넣어, 새 구성이 아직 비어 있는 자리를 가리키는 일이 없게 한다.
+    let mut places = changed(isp, image, PICTURES, &mut |x| progress("바뀐 부분 찾는 중", x * 2.0))?;
+    let pictures = places.len();
+    let ours = changed(isp, image, 0..OURS, &mut |x| progress("바뀐 부분 찾는 중", 2.0 + x * 18.0))?;
     let next = OURS..OURS + BLOCK;
     let next_crc = crc(&image[next.clone()]);
     // 버튼과 메뉴 그림만 바뀌었으면 나머지는 바로 뒤 블록만 보고 빨리 끝낸다.
-    let pictures_only = places.first().is_some_and(|p| p.start >= BASE) && isp.holds(next.clone(), next_crc, &mut |_| {})?;
-    if !pictures_only {
-        let mut rest = changed(isp, image, OURS..MEDIA.start, &mut |x| progress("나머지 화면 확인 중", 20.0 + x * 9.0))?;
-        rest.extend(changed(isp, image, MEDIA.end..image.len(), &mut |x| progress("나머지 화면 확인 중", 29.0 + x * 6.0))?);
+    let pictures_only = pictures > 0 && ours.is_empty() && isp.holds(next.clone(), next_crc, &mut |_| {})?;
+    if pictures_only {
+        progress("나머지 화면 확인 중", 35.0);
+    } else {
+        // 글자 그림은 원본에 없던 것이라 처음에는 모두 다르다. 화면이 많이 다른지 셀 때는 뺀다.
+        places.extend(changed(isp, image, GLYPHS, &mut |x| progress("나머지 화면 확인 중", 20.0 + x * 3.0))?);
+        places.extend(ours);
+        let mut rest = changed(isp, image, OURS..GLYPHS.start, &mut |x| progress("나머지 화면 확인 중", 23.0 + x))?;
+        rest.extend(changed(isp, image, GLYPHS.end..MEDIA.start, &mut |x| progress("나머지 화면 확인 중", 24.0 + x * 5.0))?);
+        rest.extend(changed(isp, image, MEDIA.end..PICTURES.start, &mut |x| progress("나머지 화면 확인 중", 29.0 + x * 6.0))?);
+        rest.extend(changed(isp, image, PICTURES.end..image.len(), &mut |_| {})?);
         let many = rest.iter().map(Range::len).sum::<usize>() > MANY;
         places.extend(rest);
         if many && !force {
@@ -212,11 +229,34 @@ fn update<C: Channel>(isp: &mut Isp<C>, image: &[u8], force: bool, progress: Pro
     Ok(Outcome::Written(bytes))
 }
 
+/// 화면이 꺼질 때까지 거듭 확인한다. 끄는 동안 연결이 잠깐 끊겨도 기다린다.
+fn wait_until_off(patience: Duration, mut ready: impl FnMut() -> Result<bool>, progress: Progress) -> Result<()> {
+    let deadline = Instant::now() + patience;
+    loop {
+        let state = ready();
+        if matches!(state, Ok(true)) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            state?;
+            bail!("화면이 꺼지지 않아 시작하지 않았습니다. 바뀐 것은 없습니다. USB 모드에서 Fn+스페이스를 5초쯤 눌러 주세요.");
+        }
+        progress("Fn+스페이스를 5초쯤 눌러 화면을 끄세요. 꺼지면 저절로 시작합니다", 0.0);
+        std::thread::sleep(Duration::from_millis(300).min(patience));
+    }
+}
+
 /// 연결된 키보드를 지금 설정과 같게 만든다. `force`면 많이 달라도 묻지 않고 넣는다.
 pub fn apply(root: &Path, settings: &Settings, pictures: &[RgbaImage], force: bool, progress: Progress) -> Result<Outcome> {
-    let port = Port::find()?; // 화면 파일을 만드는 동안 기다리게 하지 않고 연결부터 본다.
     let image = layout::compose(root, settings, pictures)?;
-    update(&mut Isp::open(port)?, &image, force, progress)
+    wait_until_off(PATIENCE, || Ok(Isp(Port::find()?).ready()), progress)?;
+    let mut isp = Isp::open(Port::find()?)?;
+    update(&mut isp, &image, force, progress)
+}
+
+/// 연결된 키보드의 화면이 꺼져 있어 바로 전체를 적용할 수 있는가.
+pub fn screen_is_off() -> Result<bool> {
+    Ok(Isp(Port::find()?).ready())
 }
 
 #[cfg(test)]
@@ -224,7 +264,7 @@ mod tests {
     use super::*;
     use std::sync::LazyLock;
 
-    const END: usize = MEDIA.end + 3 * BLOCK + 5 * PAGE + 4;
+    const END: usize = PICTURES.end + 5 * PAGE + 4;
 
     /// 업데이터를 분석한 규칙대로 답하는 키보드. 답은 조각내서 보낸다.
     struct Keyboard { flash: Vec<u8>, out: Vec<u8>, sent: Vec<Vec<u8>>, controller: u32, flash_ids: [u32; 2], refuse_page: Option<usize>, spoil: Option<usize> }
@@ -320,14 +360,14 @@ mod tests {
     fn the_rest_of_the_screen_is_filled_in() {
         // 새 키보드처럼 앞뒤가 모두 다르다. 파일의 마지막 조각은 2048바이트보다 짧다.
         let (photo, gif) = (MEDIA.start, MEDIA.end - BLOCK);
-        let (result, after) = run(keyboard(&[0, OURS + 3 * BLOCK, photo, gif, END - 1]));
-        assert_eq!(result.unwrap(), Outcome::Written(2 * BLOCK + END % BLOCK));
+        let (result, after) = run(keyboard(&[0, OURS + 3 * BLOCK, GLYPHS.start + 5, photo, gif, END - 1]));
+        assert_eq!(result.unwrap(), Outcome::Written(3 * BLOCK + END % BLOCK));
         let left: Vec<_> = (0..END).filter(|i| after.flash[*i] != IMAGE[*i]).collect();
         assert_eq!(left, [photo, gif], "사진과 GIF는 그대로다");
         let last = after.pages().last().unwrap().len();
         assert_eq!(last, END % PAGE + 12);
         // 앞부분이 같아도 나머지가 망가졌으면 고친다. 블록 중간에서 끝나는 GIF 자리의 경계도 마찬가지다.
-        for at in [OURS, MEDIA.start - 1, MEDIA.end] {
+        for at in [OURS, GLYPHS.start - 1, GLYPHS.end - 1, GLYPHS.end, MEDIA.start - 1, MEDIA.end] {
             let (result, after) = run(keyboard(&[at]));
             assert_eq!(result.unwrap(), Outcome::Written(BLOCK), "{at:#x}");
             assert!(after.flash == *IMAGE);
@@ -336,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_very_different_screen_needs_consent() {
-        let differs: Vec<_> = (0..=MANY / BLOCK).map(|i| OURS + i * BLOCK).collect();
+        let differs: Vec<_> = (0..=MANY / BLOCK).map(|i| GLYPHS.end + i * BLOCK).collect();
         let (result, after) = run(keyboard(&differs));
         assert!(matches!(result, Ok(Outcome::VeryDifferent(n)) if n == MANY + BLOCK) && after.pages().is_empty());
         let mut isp = Isp::open(after).unwrap();
@@ -355,6 +395,28 @@ mod tests {
         // 다시 적용하면 끝까지 채운다.
         let (result, after) = run(Keyboard::new(after.flash));
         assert!(result.is_ok() && after.flash == *IMAGE);
+    }
+
+    #[test]
+    fn starts_when_the_screen_turns_off() {
+        // 연결 끊김, 켜진 화면(답 없음)을 지나 꺼지면 시작한다.
+        struct Silent;
+        impl Channel for Silent {
+            fn send(&mut self, _: &[u8]) -> Result<()> { Ok(()) }
+            fn receive(&mut self, _: &mut [u8]) -> Result<usize> { std::thread::sleep(Duration::from_millis(5)); Ok(0) }
+            fn clear(&mut self) -> Result<()> { Ok(()) }
+        }
+        let (mut tries, mut told) = (0, 0);
+        wait_until_off(Duration::from_secs(20), || {
+            tries += 1;
+            match tries {
+                1 => bail!("끊김"),
+                2 => Ok(Isp(Silent).ready()),
+                _ => Ok(Isp(Keyboard::new(vec![])).ready()),
+            }
+        }, &mut |_, _| told += 1).unwrap();
+        assert_eq!((tries, told), (3, 2));
+        assert!(wait_until_off(Duration::ZERO, || Ok(false), &mut |_, _| {}).is_err());
     }
 
     #[test]

@@ -157,9 +157,31 @@ pub(crate) fn reduce(im: &RgbaImage) -> RgbaImage {
     })
 }
 
+/// 이미 256색 이하인 화면 크기 그림을 압축한다.
+pub(crate) fn pack(im: &RgbaImage) -> Vec<u8> {
+    quantize(&im.pixels().map(to565).collect::<Vec<_>>()).encode()
+}
+
+#[cfg(test)]
+pub(crate) fn from_picture(im: &RgbaImage) -> Media {
+    Media::Image(im.pixels().map(to565).collect())
+}
+
 impl Frame {
+    /// `encode`가 만든 그림을 푼다.
+    pub(crate) fn decode(data: &[u8]) -> Option<Self> {
+        let (head, body) = data.split_at_checked(FRAME_HEADER)?;
+        let palette = std::array::from_fn(|i| u16::from_le_bytes([head[16 + i * 2], head[17 + i * 2]]));
+        let pixels: Vec<u8> = if head[15] == 1 {
+            body.chunks_exact(2).flat_map(|run| std::iter::repeat_n(run[1], run[0] as usize + 1)).collect()
+        } else {
+            body.to_vec()
+        };
+        (pixels.len() == PIXELS).then_some(Self { palette, pixels })
+    }
+
     /// 줄여지면 (길이-1, 색 번호) 쌍으로, 아니면 색 번호를 그대로 저장한다.
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut runs = vec![];
         for group in self.pixels.chunk_by(|a, b| a == b) {
             group.chunks(256).for_each(|run| runs.extend([(run.len() - 1) as u8, run[0]]));
@@ -195,6 +217,23 @@ impl Media {
             let [r, g, b] = to888(color((y * WIDTH + x) as usize));
             Rgba([r, g, b, 255])
         })
+    }
+
+    /// `blob`이 만든 내용을 푼다.
+    pub fn from_blob(slot: Slot, blob: &[u8]) -> Option<Self> {
+        if slot != Slot::Gif {
+            let pixels: Vec<u16> = blob.get(11..)?.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+            return (pixels.len() == PIXELS).then_some(Self::Image(pixels));
+        }
+        let count = *blob.get(13)? as usize;
+        let delay = u16::from_le_bytes([*blob.get(16)?, *blob.get(17)?]);
+        let number = |at: usize| Some(u32::from_le_bytes(blob.get(at..at + 4)?.try_into().ok()?) as usize);
+        let frames: Option<Vec<_>> = (0..count).map(|i| {
+            let frame = blob.get(number(i * ENTRY)?..)?;
+            let len = u32::from_le_bytes(frame.get(8..12)?.try_into().ok()?) as usize;
+            Frame::decode(frame.get(..len)?)
+        }).collect();
+        frames.filter(|f| !f.is_empty()).map(|frames| Self::Gif { frames, delay })
     }
 
     /// 플래시에 기록할 내용.
@@ -418,6 +457,20 @@ mod tests {
     }
     fn solid(c: [u8; 3]) -> RgbaImage {
         RgbaImage::from_pixel(32, 48, Rgba([c[0], c[1], c[2], 255]))
+    }
+
+    #[test]
+    fn blobs_can_be_shown_again() {
+        let image = Media::Image((0..PIXELS as u32).map(|i| i as u16).collect());
+        let flat = |c| Frame { palette: [c; 256], pixels: vec![3; PIXELS] };
+        let noisy = Frame { palette: std::array::from_fn(|i| i as u16 * 77), pixels: (0..PIXELS).map(|i| (i * 31) as u8).collect() };
+        let gif = Media::Gif { frames: vec![flat(9), noisy, flat(500)], delay: 70 };
+        for (slot, media) in [(Slot::Background, &image), (Slot::Photo, &image), (Slot::Gif, &gif)] {
+            let blob = media.blob();
+            let again = Media::from_blob(slot, &blob).unwrap();
+            assert!(again.blob() == blob);
+            assert!(Media::from_blob(slot, &blob[..blob.len() - 2]).is_none() && Media::from_blob(slot, &[]).is_none());
+        }
     }
 
     #[test]

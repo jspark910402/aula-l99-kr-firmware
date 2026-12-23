@@ -27,6 +27,9 @@ const fn k(id: u8, hid: u8, label: &'static str, x: i32, y: i32, w: i32) -> Key 
     Key { id, hid, label, x, y, w }
 }
 pub const FN: u8 = 0x60;
+/// Fn의 값. 키보드 안에서만 쓰이고 PC에는 전해지지 않는다. 제조사 프로그램도 일반 키와 같은 자리에 넣는다.
+const FN_USAGE: u8 = 0xaf;
+pub const TO_FN: Bind = Bind::Key { mods: 0, usage: FN_USAGE };
 pub const KEYS: [Key; 84] = [
     k(0x01, 0x29, "Esc", 32, 34, 30),
     k(0x02, 0x3a, "F1", 97, 34, 30),
@@ -130,7 +133,7 @@ pub const TARGETS: &[Target] = &[
     combo("왼쪽 Alt", LALT, 0), combo("왼쪽 Win", LWIN, 0), combo("오른쪽 Shift", 0x20, 0), combo("오른쪽 Win", 0x80, 0),
     key("Esc", 0x29), key("Enter", 0x28), key("Back", 0x2a), key("Tab", 0x2b), key("Space", 0x2c), key("Caps", 0x39), key("Ins", 0x49), key("Del", 0x4c),
     key("Home", 0x4a), key("End", 0x4d), key("PgUp", 0x4b), key("PgDn", 0x4e), key("↑", 0x52), key("↓", 0x51), key("←", 0x50), key("→", 0x4f),
-    key("PrtSc", 0x46), key("ScrLk", 0x47), key("Pause", 0x48), key("메뉴 키", 0x65),
+    key("PrtSc", 0x46), key("ScrLk", 0x47), key("Pause", 0x48), key("메뉴 키", 0x65), ("Fn", TO_FN),
     media("재생/일시정지", 0xcd), media("정지", 0xb7), media("이전 곡", 0xb6), media("다음 곡", 0xb5),
     media("음량 +", 0xe9), media("음량 -", 0xea), media("음소거", 0xe2), media("계산기", 0x192), media("메일", 0x18a),
     combo("복사", LCTRL, 0x06), combo("붙여넣기", LCTRL, 0x19), combo("잘라내기", LCTRL, 0x1b), combo("실행 취소", LCTRL, 0x1d),
@@ -168,7 +171,7 @@ const BOARD: [(i32, &[(&str, i32)]); 8] = [
         ("", 28), ("Num 4", 8), ("Num 5", 8), ("Num 6", 8)]),
     (220, &[("왼쪽 Shift", 18), ("Z", 8), ("X", 8), ("C", 8), ("V", 8), ("B", 8), ("N", 8), ("M", 8), (",", 8), (".", 8), ("/", 8), ("오른쪽 Shift", 22),
         ("", 10), ("↑", 8), ("", 10), ("Num 1", 8), ("Num 2", 8), ("Num 3", 8), ("Num Enter", 8)]),
-    (254, &[("왼쪽 Ctrl", 10), ("왼쪽 Win", 10), ("왼쪽 Alt", 10), ("Space", 50), ("한/영 (오른쪽 Alt)", 10), ("오른쪽 Win", 10), ("메뉴 키", 10), ("한자 (오른쪽 Ctrl)", 10),
+    (254, &[("왼쪽 Ctrl", 10), ("왼쪽 Win", 10), ("왼쪽 Alt", 10), ("Space", 40), ("한/영 (오른쪽 Alt)", 10), ("오른쪽 Win", 10), ("Fn", 10), ("메뉴 키", 10), ("한자 (오른쪽 Ctrl)", 10),
         ("", 2), ("←", 8), ("↓", 8), ("→", 8), ("", 2), ("Num 0", 16), ("Num .", 8)]),
 ];
 
@@ -195,7 +198,7 @@ impl Spot {
     }
 }
 
-/// 바꾸지 않았을 때의 기능. Fn은 키보드 안에서만 쓰여 없다.
+/// 바꾸지 않았을 때의 기능.
 pub fn original(id: u8) -> Option<Bind> {
     let hid = KEYS.iter().find(|k| k.id == id)?.hid as i32;
     convert([hid, 2, hid, 0, 0]).map(|c| c.1)
@@ -242,7 +245,7 @@ impl Bind {
         Ok(match self {
             Self::Off => [5, 3, 0, 0],
             Self::Key { mods, usage } => {
-                ensure!((mods != 0 && usage == 0) || (0x04..=0x73).contains(&usage), BAD);
+                ensure!((mods != 0 && usage == 0) || (0x04..=0x73).contains(&usage) || self == TO_FN, BAD);
                 [2, mods, usage, 0]
             }
             Self::Media(code) => {
@@ -256,6 +259,11 @@ impl Bind {
 
 pub fn label(id: u8) -> &'static str {
     KEYS.iter().find(|k| k.id == id).map_or("?", |k| k.label)
+}
+
+/// Fn으로 쓸 수 있는 키가 하나도 없는가.
+pub fn without_fn(map: &Map) -> bool {
+    map.contains_key(&FN) && !map.values().any(|b| *b == TO_FN)
 }
 
 /// 키보드에 보낼 전체 표. 키 번호 × 4 자리에 네 바이트씩이고, 0은 원래 기능이다.
@@ -355,6 +363,8 @@ mod tests {
         let fn_key = one(FN, Bind::Key { mods: 0x40, usage: 0 });
         assert_eq!(fn_key[384..388], [2, 0x40, 0, 0]);
         assert_eq!(fn_key.iter().filter(|b| **b != 0).count(), 4);
+        // 제조사 프로그램은 Fn의 번호를 일반 키 칸에 그대로 넣는다.
+        assert_eq!(one(0x73, TO_FN)[460..464], [2, 0, 0xaf, 0]);
         let empty = flat(&Map::new());
         assert_eq!((&empty[574..], empty[..574].iter().all(|b| *b == 0)), (&[0xaa, 0x55][..], true));
     }
@@ -366,7 +376,7 @@ mod tests {
             assert!(bind.entry(&[]).is_ok(), "{name}");
             assert!(all[i + 1..].iter().all(|t| t.1 != *bind && t.0 != *name), "{name}");
         }
-        for bind in [Bind::Key { mods: 0, usage: 0 }, Bind::Key { mods: 0, usage: 0xe6 }, Bind::Media(1), Bind::Macro(0)] {
+        for bind in [Bind::Key { mods: 0, usage: 0 }, Bind::Key { mods: 0, usage: 0xe6 }, Bind::Key { mods: 1, usage: 0xaf }, Bind::Media(1), Bind::Macro(0)] {
             assert!(table(&Map::from([(FN, bind)]), &[]).is_err());
         }
         assert!(table(&Map::from([(0, Bind::Off)]), &[]).is_err());
@@ -380,9 +390,11 @@ mod tests {
                 assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y, "{} {}", a.name, b.name);
             }
         }
-        assert_eq!((original(0x37), original(FN)), (Some(Bind::Key { mods: 0, usage: 0x39 }), None));
-        // 원래 키는 모두 다른 키에 줄 수 있어야 한다. Fn은 키보드 안에서만 쓰여 예외다.
-        for key in KEYS.iter().filter(|k| k.id != FN) {
+        assert_eq!((original(0x37), original(FN)), (Some(Bind::Key { mods: 0, usage: 0x39 }), Some(TO_FN)));
+        let ralt = (FN, Bind::Key { mods: 0x40, usage: 0 });
+        assert_eq!([Map::new(), Map::from([ralt]), Map::from([ralt, (0x73, TO_FN)])].map(|m| without_fn(&m)), [false, true, false]);
+        // 원래 키는 모두 다른 키에 줄 수 있어야 한다.
+        for key in &KEYS {
             let bind = convert([key.hid as i32, 2, key.hid as i32, 0, 0]).unwrap().1;
             assert!(all.iter().any(|t| t.1 == bind), "{}", key.label);
         }
@@ -391,6 +403,7 @@ mod tests {
     #[test]
     fn vendor_rows_convert() {
         assert_eq!(convert([175, 2, 230, 0, 0]), Some((FN, Bind::Key { mods: 0x40, usage: 0 })));
+        assert_eq!(convert([72, 2, 175, 0, 0]), Some((0x73, TO_FN)));
         assert_eq!(convert([75, 2, 77, 0, 0]), Some((0x76, Bind::Key { mods: 0, usage: 0x4d })));
         assert_eq!(convert([77, 1, 1, 0, 0]), Some((0x78, Bind::Off)));
         assert_eq!(convert([57, 6, 5, 0, 0]), Some((0x37, Bind::Media(0xe9))));

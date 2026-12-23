@@ -1,5 +1,5 @@
 //! 제조사 원본 화면으로 새 디자인이 바꾸는 범위와 결과를 확인한다.
-use l99::{home::{self, Home}, media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, player::{self, GLYPHS}, scene, theme::{self, Theme}, title, updater};
+use l99::{boot::{self, Boot}, home::{self, Home}, media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, player::{self, GLYPHS}, scene, theme::{self, Theme}, title, updater};
 use std::{fs, path::PathBuf, sync::LazyLock};
 
 /// 늘려서 옮긴 그림 표와 언어마다의 그림 수.
@@ -625,4 +625,35 @@ fn pixel_previews_are_drawn() {
         }
         sheet.save(path).unwrap();
     }
+}
+
+/// 켤 때 나오는 화면을 바꾸면 그 애니메이션이 가리키는 그림만 바뀐다.
+#[test]
+fn startup_screen_swaps_only_its_pictures() {
+    let mut image = ORIGINAL.clone();
+    boot::install(&mut image, &root(), Boot::Stock).unwrap();
+    assert!(image == *ORIGINAL);
+    boot::install(&mut image, &root(), Boot::Mascot).unwrap();
+    let (first, stamp) = (u32_at(&ORIGINAL, u32_at(&ORIGINAL, 0x28)), layout::OURS - 12);
+    let rows = first..first + 76 * 16;
+    for range in [0..rows.start, rows.end..stamp, stamp + 4..boot::PLACE.start, boot::PLACE.end..image.len()] {
+        assert!(image[range.clone()] == ORIGINAL[range.clone()], "{range:x?}");
+    }
+    // 원본의 그림과 같은 형식이고, 모두 새 자리 안에 있다.
+    for row in rows.step_by(16) {
+        let head = |data: &[u8]| { let at = u32_at(data, row); (data[at..at + 8].to_vec(), data[row + 4..row + 12].to_vec(), data[row + 15], u32_at(data, at + 8) == u32_at(data, row + 12) & 0xff_ffff) };
+        assert_eq!(head(&image), head(&ORIGINAL));
+        let (at, len) = (u32_at(&image, row), u32_at(&image, row + 12) & 0xff_ffff);
+        assert!(boot::PLACE.contains(&at) && at + len <= boot::PLACE.end);
+    }
+    // 편집기는 원래 로고도 원본 파일에서 읽어 보여 준다.
+    let logo = boot::media(&root(), Boot::Stock).unwrap();
+    let bright = |i: usize| logo.preview(i).pixels().filter(|p| p[0] > 100).count();
+    assert_eq!((logo.frames(), bright(0)), (76, 0));
+    assert!((500..20_000).contains(&bright(75)), "{}", bright(75));
+    // 도트 테마와 함께 써도 자리가 겹치지 않는다.
+    let mut settings = Settings::default();
+    (settings.boot, settings.theme) = (Boot::Mascot, Theme::dots());
+    let both = layout::compose(&root(), &settings, &icons::pictures(&root(), &settings).unwrap()).unwrap();
+    assert!(both[boot::PLACE] == image[boot::PLACE] && both[first..first + 76 * 16] == image[first..first + 76 * 16]);
 }

@@ -1,5 +1,5 @@
 //! 프로그램 폴더의 `data`에 저장하는 설정과 사용자 아이콘.
-use crate::{glyphs, home::{Home, MENU}, keymap::Map, live::Live, macros::Macro, theme::{Color, Theme}};
+use crate::{boot::Boot, glyphs, home::{Home, MENU}, keymap::Map, live::Live, macros::Macro, theme::{Color, Theme}};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{ErrorKind, Write}, path::{Path, PathBuf}, time::SystemTime};
@@ -49,6 +49,9 @@ pub struct Settings {
     /// 홈 버튼의 배열.
     #[serde(default)]
     pub layout: Home,
+    /// 키보드를 켤 때 나오는 화면.
+    #[serde(default)]
+    pub boot: Boot,
     #[serde(default)]
     pub theme: Theme,
     /// 도트 테마로 바꾸기 전의 색. 되돌릴 때 쓴다.
@@ -69,7 +72,7 @@ const VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), plain: None, keys: Keys::default(), keymap: Map::new(), macros: vec![], live: Live::default() }
+        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), boot: Boot::default(), theme: Theme::default(), plain: None, keys: Keys::default(), keymap: Map::new(), macros: vec![], live: Live::default() }
     }
 }
 

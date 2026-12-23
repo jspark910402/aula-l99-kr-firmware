@@ -11,7 +11,7 @@ mod ui;
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
-    backup, clock, cut::Cut,
+    backup, boot::{self, Boot}, clock, cut::Cut,
     live, monitor::Load, music, title, weather::{self, SKIES},
     deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel, pixel, press::Catch, scene,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
@@ -50,6 +50,7 @@ const PICK: i32 = 122;
 const TO_BACKGROUND: i32 = 123;
 const TO_PHOTO: i32 = 124;
 const TO_GIF: i32 = 125;
+const TO_BOOT: i32 = 117;
 const FILL: i32 = 126;
 const CONTAIN: i32 = 127;
 const CROP: i32 = 119;
@@ -107,6 +108,9 @@ const BAR_COLORS: i32 = 450;
 /// 바로가기 버튼이 할 일의 목록.
 const KINDS: i32 = 470;
 const KIND_NAMES: [&str; 6] = ["파일이나 프로그램 고르기…", "함께 열 파일 더하기…", "단축키 누르기…", "문구 입력", launch::LOCK, launch::MIC];
+/// 켤 때 나오는 화면에서 고를 것. 켤 때를 고르면 그 아래에 펼쳐진다.
+const BOOTS: i32 = 490;
+const BOOT_DROP: i32 = 66;
 const BACKUP: i32 = 480;
 const EXPORT: i32 = 481;
 const IMPORT: i32 = 482;
@@ -144,7 +148,7 @@ const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::
 const VIEWS: [&str; 8] = ["home", "panel", "settings", "lighting", "calculator", "music", "live", "clock"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 77] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 81] = [
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 20, 84, 42)),
     (PAGE_DECK, ALL, "바로가기", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -212,13 +216,17 @@ const CONTROLS: [(i32, &[Page], &str, Area); 77] = [
     (BACKUP, DESIGN, "설정 백업", (514, 540, 84, 38)),
     (APPLY_ALL, DESIGN, "업데이터로 복구", (606, 540, 130, 38)),
     (APPLY, DESIGN, "키보드에 적용", (746, 540, 122, 38)),
-    (PICK, MEDIA, "파일 선택", (738, 122, 110, 36)),
-    (TO_BACKGROUND, MEDIA, "배경", (416, 220, 110, 36)),
-    (TO_PHOTO, MEDIA, "사진 액자", (536, 220, 110, 36)),
-    (TO_GIF, MEDIA, "GIF", (656, 220, 110, 36)),
-    (FILL, MEDIA, "화면 채우기", (416, 312, 110, 36)),
-    (CONTAIN, MEDIA, "전체 보이기", (536, 312, 110, 36)),
-    (CROP, MEDIA, "자르기 · 구간", (656, 312, 110, 36)),
+    (TO_BACKGROUND, MEDIA, "배경", (416, 148, 102, 36)),
+    (TO_PHOTO, MEDIA, "사진 액자", (526, 148, 102, 36)),
+    (TO_GIF, MEDIA, "GIF", (636, 148, 102, 36)),
+    (TO_BOOT, MEDIA, "켤 때", (746, 148, 102, 36)),
+    (BOOTS, MEDIA, boot::CHOICES[0].1, (416, 214, 139, 36)),
+    (BOOTS + 1, MEDIA, boot::CHOICES[1].1, (562, 214, 140, 36)),
+    (BOOTS + 2, MEDIA, boot::CHOICES[2].1, (709, 214, 139, 36)),
+    (PICK, MEDIA, "파일 선택", (738, 204, 110, 36)),
+    (FILL, MEDIA, "화면 채우기", (416, 286, 110, 36)),
+    (CONTAIN, MEDIA, "전체 보이기", (536, 286, 110, 36)),
+    (CROP, MEDIA, "자르기 · 구간", (656, 286, 110, 36)),
     (TIME, MEDIA, "키보드 시간 맞추기", (396, 540, 160, 38)),
     (RESTORE, MEDIA, "넣었던 그림 복원", (566, 540, 152, 38)),
     (SEND, MEDIA, "키보드에 넣기", (728, 540, 140, 38)),
@@ -309,7 +317,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | LAMP_ON | MUSIC_COLOR | TITLE_ON | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (BOOTS..BOOTS + 3).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | LAMP_ON | MUSIC_COLOR | TITLE_ON | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | TO_BOOT | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -355,6 +363,10 @@ struct App {
     media: RefCell<Option<Arc<Media>>>,
     media_generation: Cell<u32>,
     media_slot: Cell<Slot>,
+    /// 고른 파일을 넣는 중이다. 복원할 때는 아니다.
+    sending: Cell<bool>,
+    /// 넣을 자리가 켤 때 나오는 화면이면 그중 고른 것.
+    for_boot: Cell<Option<Boot>>,
     cut: Cell<Cut>,
     fit: Cell<Fit>,
     frame: Cell<usize>,
@@ -843,7 +855,7 @@ impl App {
     fn set_busy(&self, busy: bool) {
         self.busy.set(busy);
         keyboard::pause(busy || self.updater.get());
-        for id in [CONNECT, APPLY, APPLY_ALL, TIME, PICK, TO_BACKGROUND, TO_PHOTO, TO_GIF, FILL, CONTAIN] {
+        for id in [CONNECT, APPLY, APPLY_ALL, TIME, PICK, TO_BACKGROUND, TO_PHOTO, TO_GIF, TO_BOOT, BOOTS, BOOTS + 1, BOOTS + 2, FILL, CONTAIN] {
             unsafe { let _ = EnableWindow(self.control(id), !busy); }
         }
         self.update_send();
@@ -955,6 +967,9 @@ impl App {
             let visible = only.contains(&page);
             unsafe { let _ = ShowWindow(self.control(id), if visible { SW_SHOWNA } else { SW_HIDE }); }
         }
+        if page == Page::Screen {
+            if self.file().is_none() && self.for_boot.get().is_none() { self.show_kept() } else { self.arrange_screen() }
+        }
         self.animate();
         self.update_send();
         self.update_edit();
@@ -983,7 +998,10 @@ impl App {
             (MORE, times),
             (MACRO_DELETE, exists && !recording),
             (SEND_MACRO, !recording),
-            (SEND, self.media.borrow().is_some()),
+            (SEND, match self.for_boot.get() {
+                None => self.file().is_some() && self.media.borrow().is_some(),
+                Some(boot) => boot != Boot::Own || self.media.borrow().is_some(),
+            }),
             (RESTORE, !keep::slots(&self.root).is_empty()),
             (CROP, self.media_path.borrow().is_some()),
             (HIDE, self.menu.get() != home::SETTINGS),
@@ -1032,6 +1050,10 @@ impl App {
         }
         *self.media_path.borrow_mut() = Some(path);
         self.cut.set(Cut::default());
+        if self.for_boot.get().is_some() {
+            self.for_boot.set(Some(Boot::Own));
+        }
+        self.arrange_screen();
         // 영상은 길고 비율도 제각각이라 쓸 부분부터 고른다.
         if !(video && self.crop_media()) {
             self.convert_media();
@@ -1057,7 +1079,7 @@ impl App {
     }
 
     fn convert_media(&self) {
-        for id in [TO_BACKGROUND, TO_PHOTO, TO_GIF, FILL, CONTAIN] {
+        for id in [TO_BACKGROUND, TO_PHOTO, TO_GIF, TO_BOOT, FILL, CONTAIN] {
             unsafe { let _ = InvalidateRect(Some(self.control(id)), None, false); }
         }
         let Some(path) = self.media_path.borrow().clone() else { return };
@@ -1071,7 +1093,10 @@ impl App {
         self.redraw(SCREEN);
         self.redraw(CARD);
         self.set_status("키보드 화면에 맞게 바꾸는 중입니다…");
-        let (slot, fit, cut, poster) = (self.media_slot.get(), self.fit.get(), self.cut.get(), self.poster());
+        // 켤 때 화면은 자리와 상관없이 움직이는 파일이면 움직이게 한다.
+        let moves = media::is_video(&path) || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        let slot = if self.for_boot.get().is_none() { self.media_slot.get() } else if moves { Slot::Gif } else { Slot::Photo };
+        let (fit, cut, poster) = (self.fit.get(), self.cut.get(), self.poster());
         std::thread::spawn(move || {
             poster.send(Event::Media(generation, guarded(|| media::load(&path, slot, fit, &cut))));
         });
@@ -1089,11 +1114,103 @@ impl App {
             return;
         }
         let root = self.root.clone();
+        self.sending.set(true);
         self.begin("USB 연결을 확인하는 중입니다…", move |poster| Event::Sent(guarded(|| {
             let (blob, time) = panel::upload(slot, &media, &mut every_percent(poster))?;
-            let kept = keep::save(&root, slot, &blob).err().map_or(String::new(), |e| format!(" 복원용으로 보관하지는 못했습니다: {e:#}"));
+            let kept = keep::save(&root, slot, &blob).inspect_err(|_| keep::forget(&root, slot)).err().map_or(String::new(), |e| format!(" 복원용으로 보관하지는 못했습니다: {e:#}"));
             Ok(format!("키보드에 넣고 내용까지 확인했습니다({}초).{kept}", time.as_secs()))
         })));
+    }
+
+    /// 고른 파일이 없을 때, 그 자리에 마지막으로 넣은 그림을 보여 준다.
+    fn show_kept(&self) {
+        let slot = self.media_slot.get();
+        let generation = self.media_generation.get() + 1;
+        self.media_generation.set(generation);
+        *self.media.borrow_mut() = None;
+        self.frame.set(0);
+        self.animate();
+        self.arrange_screen();
+        if keep::slots(&self.root).contains(&slot) {
+            let (root, poster) = (self.root.clone(), self.poster());
+            std::thread::spawn(move || {
+                poster.send(Event::Media(generation, guarded(|| keep::media(&root, slot))));
+            });
+        }
+    }
+
+    // ── 켤 때 나오는 화면 ──
+    /// 화면 메뉴에서 쓰고 있는 파일. 켤 때 화면은 내 그림일 때만 파일을 쓴다.
+    fn file(&self) -> Option<PathBuf> {
+        if self.for_boot.get().is_some_and(|b| b != Boot::Own) { None } else { self.media_path.borrow().clone() }
+    }
+
+    /// 켤 때 나올 화면을 고르고 모습을 바로 보여 준다. 새로 고른 파일은 적용할 때 보관한다.
+    fn choose_boot(&self, boot: Boot) {
+        self.for_boot.set(Some(boot));
+        if self.file().is_some() {
+            self.convert_media();
+        } else {
+            if boot != Boot::Own || boot::has_own(&self.root) {
+                self.model.borrow_mut().boot = boot;
+            }
+            self.media_generation.set(self.media_generation.get() + 1);
+            *self.media.borrow_mut() = boot::media(&self.root, boot).map(Arc::new);
+            self.frame.set(0);
+            self.animate();
+            self.set_status(if boot == Boot::Own && self.media.borrow().is_none() {
+                "켤 때 나올 그림이나 GIF를 골라 주세요."
+            } else {
+                "키보드에 적용을 누르면 다음에 켤 때부터 나옵니다."
+            });
+        }
+        self.arrange_screen();
+    }
+
+    /// 새로 고른 파일이 있으면 보관하고, 켤 때 화면을 포함한 지금 설정을 키보드에 넣는다.
+    fn apply_boot(&self) {
+        if self.file().is_some() {
+            let Some(media) = self.media.borrow().clone() else { return };
+            if let Err(e) = boot::save(&self.root, &media) {
+                return self.error("고른 그림을 보관하지 못했습니다", &e);
+            }
+            *self.media_path.borrow_mut() = None;
+            self.choose_boot(Boot::Own);
+        }
+        self.apply(false);
+    }
+
+    /// 화면 메뉴의 버튼 자리. 켤 때를 고르면 고를 것이 한 줄 펼쳐지고 그 아래가 밀린다.
+    fn place(&self, id: i32, (x, y, w, h): Area) -> Area {
+        let down = if self.for_boot.get().is_some() && matches!(id, PICK | FILL | CONTAIN | CROP) { BOOT_DROP } else { 0 };
+        (x, y + down, w, h)
+    }
+
+    /// 넣을 자리에 맞게 화면 메뉴의 버튼을 놓고, 쓰지 않는 것은 감춘다.
+    fn arrange_screen(&self) {
+        let boot = self.for_boot.get();
+        set_text(self.control(SEND), if boot.is_some() { "키보드에 적용" } else { "키보드에 넣기" });
+        for (id, only, _, area) in controls() {
+            if only != MEDIA {
+                continue;
+            }
+            let control = self.control(id);
+            unsafe { let _ = InvalidateRect(Some(control), None, false); }
+            let visible = match id {
+                PICK => boot.is_none_or(|b| b == Boot::Own),
+                FILL | CONTAIN | CROP => self.file().is_some(),
+                _ if (BOOTS..BOOTS + 3).contains(&id) => boot.is_some(),
+                _ => continue,
+            };
+            let r = self.theme.borrow().rect(self.place(id, area));
+            unsafe {
+                let _ = SetWindowPos(control, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = ShowWindow(control, if visible && self.page.get() == Page::Screen { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+        self.update_send();
+        self.redraw(CARD);
+        self.redraw(SCREEN);
     }
 
     /// 보관한 그림을 키보드에 다시 넣는다. 업데이터로 복구한 뒤에는 저절로 묻는다.
@@ -1495,7 +1612,9 @@ impl App {
                 match result {
                     Ok(media) => {
                         *self.media.borrow_mut() = Some(Arc::new(media));
-                        self.set_status("미리보기가 키보드에 들어갈 모습입니다.");
+                        if self.file().is_some() {
+                            self.set_status("미리보기가 키보드에 들어갈 모습입니다.");
+                        }
                     }
                     Err(e) => self.set_status(format!("{e:#}")),
                 }
@@ -1506,8 +1625,16 @@ impl App {
             }
             Event::Sent(result) => {
                 self.set_busy(false);
+                let sent = self.sending.take();
                 match result {
                     Ok(note) => {
+                        if sent {
+                            // 넣은 파일은 이제 그 자리의 그림이다.
+                            *self.media_path.borrow_mut() = None;
+                        }
+                        if self.file().is_none() && self.for_boot.get().is_none() {
+                            self.show_kept();
+                        }
                         self.set_progress(100.0);
                         self.set_status(note);
                         self.redraw(CARD);
@@ -1789,9 +1916,23 @@ impl App {
                 }
             }
             PICK => self.choose_media(),
+            TO_BOOT => {
+                let now = self.model.borrow().boot;
+                if self.for_boot.get().is_none() {
+                    self.choose_boot(now);
+                }
+            }
+            _ if (BOOTS..BOOTS + 3).contains(&id) => self.choose_boot(boot::CHOICES[(id - BOOTS) as usize].0),
             TO_BACKGROUND | TO_PHOTO | TO_GIF => {
+                self.for_boot.set(None);
                 self.media_slot.set(match id { TO_BACKGROUND => Slot::Background, TO_PHOTO => Slot::Photo, _ => Slot::Gif });
-                self.convert_media();
+                if self.file().is_some() {
+                    self.arrange_screen();
+                    self.convert_media();
+                } else {
+                    self.show_kept();
+                    self.set_status("");
+                }
             }
             FILL | CONTAIN => {
                 self.fit.set(if id == FILL { Fit::Fill } else { Fit::Contain });
@@ -1800,6 +1941,7 @@ impl App {
             RESTORE => self.restore(false),
             CROP => { self.crop_media(); }
             TIME => self.set_time(),
+            SEND if self.for_boot.get().is_some() => self.apply_boot(),
             SEND => self.send_media(),
             TRAY_OPEN => self.show(),
             TRAY_EXIT => self.quit(),
@@ -2043,8 +2185,8 @@ impl App {
             let color = if self.key_bind() == Some(spot.bind) { [30, 26, 10] } else { FG };
             theme.text(dc, Font::Small, color, (x - 2, y, w + 4, h), spot.label(), DT_CENTER);
         }
-        let note = if self.model.borrow().keymap.contains_key(&keymap::FN) {
-            "Fn 키를 바꾸면 Fn+스페이스 같은 Fn 조합이 안 될 수 있습니다. 키보드에 적용을 쓰려면 Fn을 원래대로 돌려야 할 수 있습니다."
+        let note = if keymap::without_fn(&self.model.borrow().keymap) {
+            "Fn으로 쓰는 키가 없어 Fn+스페이스 같은 Fn 조합이 안 될 수 있습니다. 아래 키보드의 Fn을 다른 키에 넣어 두세요."
         } else {
             "적용하면 키보드의 키 설정과 매크로가 모두 이 화면의 내용으로 바뀝니다. AULA 프로그램을 켜면 그쪽 설정으로 다시 바뀔 수 있습니다."
         };
@@ -2161,24 +2303,44 @@ impl App {
         let theme = self.theme.borrow();
         let media = self.media.borrow().clone();
         theme.text(dc, Font::Title, FG, (396, 22, 472, 36), "키보드 화면", DT_LEFT);
-        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "배경, 사진 액자, GIF를 바꿉니다.", DT_LEFT);
-        let path = self.media_path.borrow();
+        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "배경, 사진 액자, GIF, 켤 때 나오는 화면을 바꿉니다.", DT_LEFT);
+        let path = self.file();
         let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let detail = match media.as_deref() {
             Some(Media::Gif { frames, delay }) => format!("{}프레임 · {:.1}초", frames.len(), frames.len() as f64 * *delay as f64 / 1000.0),
             Some(Media::Image(_)) => "이미지".into(),
             None => "PNG, JPG, BMP, WebP, GIF, MP4".into(),
         };
-        theme.text(dc, Font::Bold, FG, (416, 116, 306, 26), name.as_deref().unwrap_or("파일을 골라 주세요"), DT_LEFT);
-        theme.text(dc, Font::Small, MUTED, (416, 144, 306, 20), &detail, DT_LEFT);
-        theme.text(dc, Font::Small, MUTED, (416, 194, 432, 20), "넣을 자리", DT_LEFT);
-        theme.text(dc, Font::Small, MUTED, (416, 286, 432, 20), "크기 맞춤", DT_LEFT);
+        let now = self.model.borrow().boot;
+        let boot_name = boot::CHOICES.iter().find(|c| c.0 == now).map_or("", |c| c.1);
+        // 켤 때 화면은 장수와 길이를 키보드가 정한다.
+        let boot = self.for_boot.get();
+        let (empty, detail) = match boot {
+            Some(Boot::Own) if path.is_none() && media.is_some() => ("보관한 내 그림", "키보드를 켤 때 한 번 나옵니다.".into()),
+            None if path.is_none() && media.is_some() => ("마지막으로 넣은 그림", detail),
+            Some(Boot::Own) | None => ("파일을 골라 주세요", detail),
+            Some(_) => (boot_name, "키보드를 켤 때 한 번 나옵니다.".into()),
+        };
+        let down = if boot.is_some() { BOOT_DROP } else { 0 };
+        theme.text(dc, Font::Small, MUTED, (416, 122, 432, 20), "넣을 자리", DT_LEFT);
+        if boot.is_some() {
+            theme.text(dc, Font::Small, MUTED, (416, 190, 432, 20), "켤 때 나올 화면", DT_LEFT);
+        }
+        theme.text(dc, Font::Bold, FG, (416, 198 + down, 306, 26), name.as_deref().unwrap_or(empty), DT_LEFT);
+        theme.text(dc, Font::Small, MUTED, (416, 226 + down, 306, 20), &detail, DT_LEFT);
+        if path.is_some() {
+            theme.text(dc, Font::Small, MUTED, (416, 260 + down, 432, 20), "크기 맞춤", DT_LEFT);
+        }
         let kept = keep::slots(&self.root);
-        if !kept.is_empty() {
-            theme.text(dc, Font::Small, MUTED, (416, 360, 432, 20), &format!("복원할 수 있는 그림: {}", keep::names(&kept)), DT_LEFT);
+        if !kept.is_empty() && boot.is_none() {
+            theme.text(dc, Font::Small, MUTED, (416, 368, 432, 20), &format!("복원할 수 있는 그림: {}", keep::names(&kept)), DT_LEFT);
+        }
+        if boot.is_none() {
+            theme.text(dc, Font::Small, MUTED, (416, 346, 432, 20), &format!("켤 때 나오는 화면: {boot_name}"), DT_LEFT);
         }
         match media {
             Some(media) => blit(dc, &media.preview(self.frame.get()), theme.rect(SCREEN)),
+            None if boot == Some(Boot::Stock) => theme.text(dc, Font::Body, MUTED, DROP_HINT, "제조사의 로고가 나옵니다.", DT_CENTER),
             None if path.is_none() => theme.text(dc, Font::Body, MUTED, DROP_HINT, "이미지, GIF, 영상을 여기에 끌어 놓으세요.", DT_CENTER),
             None => {}
         }
@@ -2242,6 +2404,9 @@ impl App {
                 _ if (COLUMN..COLUMN + 3).contains(&id) => self.model.borrow().layout.columns == COLUMNS[(id - COLUMN) as usize],
                 _ if (BAR_BUTTON..BAR_BUTTON + 4).contains(&id) => self.model.borrow().layout.bar[(id - BAR_BUTTON) as usize],
                 _ if (VIEW..VIEW + VIEWS.len() as i32).contains(&id) => self.view.get() == (id - VIEW) as usize,
+                TO_BOOT => self.for_boot.get().is_some(),
+                _ if (BOOTS..BOOTS + 3).contains(&id) => self.for_boot.get() == Some(boot::CHOICES[(id - BOOTS) as usize].0),
+                _ if self.for_boot.get().is_some() && matches!(id, TO_BACKGROUND | TO_PHOTO | TO_GIF) => false,
                 TO_BACKGROUND => self.media_slot.get() == Slot::Background,
                 TO_PHOTO => self.media_slot.get() == Slot::Photo,
                 TO_GIF => self.media_slot.get() == Slot::Gif,
@@ -2261,7 +2426,7 @@ impl App {
     fn relayout(&self) {
         let theme = Theme::new(fit_client(self.hwnd, WINDOW, self.client()));
         for (id, _, _, area) in controls() {
-            let r = theme.rect(area);
+            let r = theme.rect(self.place(id, area));
             let control = self.control(id);
             unsafe {
                 let _ = SetWindowPos(control, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2506,6 +2671,8 @@ fn run() -> Result<()> {
             media: RefCell::new(None),
             media_generation: Cell::new(0),
             media_slot: Cell::new(Slot::Photo),
+            sending: Cell::new(false),
+            for_boot: Cell::new(None),
             cut: Cell::default(),
             fit: Cell::new(Fit::Fill),
             frame: Cell::new(0),

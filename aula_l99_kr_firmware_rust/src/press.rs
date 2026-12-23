@@ -1,5 +1,5 @@
 //! 바로가기 버튼으로 단축키를 누르고 문구를 입력한다. 지금 쓰는 창이 직접 친 것처럼 받는다.
-use crate::{keymap::{Bind, TARGETS}, macros};
+use crate::{keymap::{Bind, TARGETS, TO_FN}, macros};
 use anyhow::{Context, Result, ensure};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -25,7 +25,7 @@ impl Shortcut {
             mods |= 1 << at;
         }
         let name = ALIASES.iter().find(|a| a.0.eq_ignore_ascii_case(name)).map_or(name, |a| a.1);
-        let usage = TARGETS.iter().find_map(|(known, bind)| match bind {
+        let usage = TARGETS.iter().filter(|t| t.1 != TO_FN).find_map(|(known, bind)| match bind {
             Bind::Key { mods: 0, usage } if known.eq_ignore_ascii_case(name) => Some(*usage),
             _ => None,
         });

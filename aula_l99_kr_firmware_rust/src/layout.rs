@@ -1,5 +1,5 @@
 //! 제조사 원본 화면과 저장 공간의 자리.
-use crate::{modern, player, scene, settings::Settings};
+use crate::{boot, modern, player, scene, settings::Settings};
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
 use sha2::{Digest, Sha256};
@@ -41,6 +41,13 @@ pub(crate) fn u32_at(data: &[u8], at: usize) -> Result<usize> {
     Ok(u32::from_le_bytes(bytes(data, at)?) as usize)
 }
 
+/// 제조사 원본의 앞부분(`OURS`까지). 미리보기에만 쓰므로 전체를 풀거나 확인하지 않는다.
+pub fn read_stock_head(root: &Path) -> Result<Vec<u8>> {
+    let mut data = vec![];
+    zip::ZipArchive::new(File::open(root.join(STOCK))?)?.by_index(0)?.take(OURS as u64).read_to_end(&mut data)?;
+    Ok(data)
+}
+
 /// 제조사 원본 뒤에 빈 그림 자리를 붙여 돌려준다.
 pub fn read_stock(root: &Path) -> Result<Vec<u8>> {
     let path = root.join(STOCK);
@@ -57,6 +64,7 @@ pub fn compose(root: &Path, settings: &Settings, pictures: &[RgbaImage]) -> Resu
     let mut data = read_stock(root)?;
     modern::patch(&mut data, &settings.theme, &settings.layout)?;
     player::install(&mut data, &settings.theme)?;
+    boot::install(&mut data, root, settings.boot)?;
     if settings.theme.pixel {
         scene::install(&mut data, root, &settings.theme, &settings.layout)?;
     }

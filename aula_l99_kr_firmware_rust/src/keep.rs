@@ -36,12 +36,24 @@ pub fn background(root: &Path) -> Option<RgbaImage> {
 
 /// 하나라도 손상되었으면 아무것도 넣기 전에 알 수 있도록 한 번에 읽는다.
 pub fn load(root: &Path) -> Result<Vec<(Slot, Vec<u8>)>> {
-    slots(root).into_iter().map(|slot| {
-        let content = fs::read(file(root, slot)).with_context(|| format!("보관한 {} 그림을 읽을 수 없습니다.", slot.name()))?;
-        let good = content.split_first_chunk::<4>().filter(|(check, blob)| !blob.is_empty() && blob.len() <= slot.capacity() && crc(blob).to_le_bytes() == **check);
-        ensure!(good.is_some(), "보관한 {} 그림이 손상되었습니다. 키보드는 그대로입니다. 그 자리에 그림을 새로 넣으면 다시 보관됩니다.", slot.name());
-        Ok((slot, content[4..].to_vec()))
-    }).collect()
+    slots(root).into_iter().map(|slot| Ok((slot, read(root, slot)?))).collect()
+}
+
+fn read(root: &Path, slot: Slot) -> Result<Vec<u8>> {
+    let content = fs::read(file(root, slot)).with_context(|| format!("보관한 {} 그림을 읽을 수 없습니다.", slot.name()))?;
+    let good = content.split_first_chunk::<4>().filter(|(check, blob)| !blob.is_empty() && blob.len() <= slot.capacity() && crc(blob).to_le_bytes() == **check);
+    ensure!(good.is_some(), "보관한 {} 그림이 손상되었습니다. 키보드는 그대로입니다. 그 자리에 그림을 새로 넣으면 다시 보관됩니다.", slot.name());
+    Ok(content[4..].to_vec())
+}
+
+/// 이 편집기로 그 자리에 마지막에 넣은 그림.
+pub fn media(root: &Path, slot: Slot) -> Result<Media> {
+    Media::from_blob(slot, &read(root, slot)?).with_context(|| format!("보관한 {} 그림을 미리 볼 수 없습니다.", slot.name()))
+}
+
+/// 보관하지 못했을 때, 이미 키보드에 없는 예전 그림을 지운다.
+pub fn forget(root: &Path, slot: Slot) {
+    let _ = fs::remove_file(file(root, slot));
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 /target/
 /dist/
 /data/
+/data-*/
 /generated/
 /update-package/
 

@@ -11,9 +11,9 @@ mod ui;
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
-    clock, cut::Cut,
+    backup, clock, cut::Cut,
     live, monitor::Load, music, title, weather::{self, SKIES},
-    deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel, pixel, scene,
+    deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel, pixel, press::Catch, scene,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
 };
@@ -104,6 +104,12 @@ const SEND_MAP: i32 = 375;
 /// 지역 목록. 첫 칸은 날씨를 받지 않는 것이다.
 const CITIES: i32 = 400;
 const BAR_COLORS: i32 = 450;
+/// 바로가기 버튼이 할 일의 목록.
+const KINDS: i32 = 470;
+const KIND_NAMES: [&str; 6] = ["파일이나 프로그램 고르기…", "함께 열 파일 더하기…", "단축키 누르기…", "문구 입력", launch::LOCK, launch::MIC];
+const BACKUP: i32 = 480;
+const EXPORT: i32 = 481;
+const IMPORT: i32 = 482;
 /// 키에 묶을 매크로 목록. 마지막 칸은 매크로 화면으로 간다.
 const MACROS: i32 = 430;
 const TRAY_OPEN: i32 = 200;
@@ -138,7 +144,7 @@ const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::
 const VIEWS: [&str; 8] = ["home", "panel", "settings", "lighting", "calculator", "music", "live", "clock"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 76] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 77] = [
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 20, 84, 42)),
     (PAGE_DECK, ALL, "바로가기", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -187,7 +193,7 @@ const CONTROLS: [(i32, &[Page], &str, Area); 76] = [
     (THEME_RESET, THEME, "기본 색으로", (396, 540, 110, 38)),
     (NAME, DECK, "", (426, 185, 412, 22)),
     (TARGET, DECK, "", (426, 257, 310, 22)),
-    (BROWSE, DECK, "파일 선택", (758, 250, 90, 36)),
+    (BROWSE, DECK, "대상 선택", (758, 250, 90, 36)),
     (GLYPH, EDIT, "아이콘 고르기", (416, 324, 106, 36)),
     (IMAGE, EDIT, "내 이미지", (530, 324, 86, 36)),
     (RESET, EDIT, "자동", (624, 324, 64, 36)),
@@ -203,6 +209,7 @@ const CONTROLS: [(i32, &[Page], &str, Area); 76] = [
     (TEST, DECK, "실행해 보기", (748, 324, 100, 36)),
     (AUTOSTART, DECK, "Windows 시작 시 자동 실행 (트레이에서 시작)", (396, 412, 472, 30)),
     (CONNECT, DECK, "연결 켜기", (396, 540, 104, 38)),
+    (BACKUP, DESIGN, "설정 백업", (514, 540, 84, 38)),
     (APPLY_ALL, DESIGN, "업데이터로 복구", (606, 540, 130, 38)),
     (APPLY, DESIGN, "키보드에 적용", (746, 540, 122, 38)),
     (PICK, MEDIA, "파일 선택", (738, 122, 110, 36)),
@@ -243,7 +250,7 @@ enum Page { Deck, Home, Theme, Screen, Light, Keys, Macro, Live }
 enum Event {
     Show,
     Deck(u32, Signal),
-    Launched(String, Result<()>),
+    Launched(String, Result<&'static str>),
     Tile(usize, u32, Result<RgbaImage>),
     Progress(String, f64),
     Quick(Result<panel::Quick>),
@@ -369,6 +376,8 @@ struct App {
     macro_at: Cell<usize>,
     exact: Cell<bool>,
     recording: RefCell<Option<(Recorder, recorder::Listener)>>,
+    /// 버튼에 넣을 단축키를 기다리고 있다.
+    catching: RefCell<Option<(Catch, recorder::Listener)>>,
     /// 움직이고 있는 음악 막대와 그 상태.
     music: RefCell<Option<live::Worker>>,
     tune: music::Tune,
@@ -418,6 +427,7 @@ impl App {
 
     // ── 편집 ──
     fn select(&self, slot: usize) {
+        self.stop_catching();
         let slot = slot.min(SLOTS - 1);
         self.selected.set(slot);
         let row = self.model.borrow().rows[slot].clone();
@@ -462,6 +472,114 @@ impl App {
             }
         });
         self.select(slot);
+    }
+
+    /// 고른 버튼이 할 일을 정한다.
+    fn write_target(&self, target: String) {
+        let slot = self.selected.get();
+        self.edit(slot, |row| row.target = target);
+        self.select(slot);
+    }
+
+    fn choose_kind(&self, kind: usize) {
+        let slot = self.selected.get();
+        let now = self.model.borrow().rows[slot].target.trim().to_owned();
+        match kind {
+            0 | 1 => {
+                let filter = "프로그램과 바로가기\0*.exe;*.lnk;*.url\0모든 파일\0*.*\0";
+                let Some(path) = open_file(self.hwnd, if kind == 0 { "실행할 파일 선택" } else { "함께 열 파일 선택" }, filter) else { return };
+                // 여는 것이 아니면 함께 쓸 수 없어 새로 고른 파일로 바꾼다.
+                if kind == 1 && matches!(Target::parse(&now), Ok(Some(target)) if target.opens()) {
+                    self.write_target(format!("{now}{}{}", launch::AND, path.display()));
+                    self.set_status("버튼을 누르면 모두 차례로 엽니다. 더 넣으려면 다시 고르고, 웹 주소는 | 뒤에 적으세요.");
+                } else {
+                    self.set_target(slot, &path);
+                }
+            }
+            2 => match recorder::listen(self.hwnd, WM_RECORD) {
+                Ok(listener) => {
+                    *self.catching.borrow_mut() = Some((Catch::default(), listener));
+                    self.set_status("버튼에 넣을 단축키를 지금 누르세요. 예: Win+Shift+S. 그만두려면 왼쪽 화면의 버튼을 누르세요.");
+                }
+                Err(e) => self.error("단축키를 받을 수 없습니다", &e),
+            },
+            3 => {
+                self.write_target(format!("{} ", launch::TEXT));
+                let field = self.control(TARGET);
+                unsafe {
+                    let _ = SetFocus(Some(field));
+                    SendMessageW(field, EM_SETSEL, Some(WPARAM(i32::MAX as usize)), Some(LPARAM(-1)));
+                }
+                self.set_status("'문구:' 뒤에 입력할 글을 적으세요. 이 PC에 그대로 저장되므로 비밀번호는 적지 마세요.");
+            }
+            _ => {
+                self.write_target(KIND_NAMES[kind].into());
+                self.set_status(format!("버튼을 누르면 바로 동작합니다: {}", KIND_NAMES[kind]));
+            }
+        }
+    }
+
+    fn on_caught(&self, key: u8, down: bool) {
+        let caught = self.catching.borrow_mut().as_mut().and_then(|c| c.0.push(key, down));
+        let Some(keys) = caught else { return };
+        self.stop_catching();
+        match keys.check() {
+            Ok(()) => {
+                self.write_target(format!("{} {}", launch::KEYS, keys.name()));
+                self.set_status(format!("{}을(를) 넣었습니다. 버튼을 누르면 그때 쓰고 있는 창에 입력됩니다.", keys.name()));
+            }
+            Err(e) => self.set_status(format!("{e:#}")),
+        }
+    }
+
+    fn stop_catching(&self) {
+        let ended = self.catching.borrow_mut().take();
+        if ended.is_some() {
+            drop(ended);
+            self.set_status("단축키 받기를 끝냈습니다.");
+        }
+    }
+
+    // ── 설정 백업 ──
+    fn export(&self) {
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let name = format!("L99-설정-{}{:02}{:02}.zip", now.wYear, now.wMonth, now.wDay);
+        let Some(path) = save_file(self.hwnd, "설정 내보내기", "설정 백업\0*.zip\0", &name, "zip") else { return };
+        let settings = self.model.borrow().clone();
+        match backup::save(&self.root, &settings, &path) {
+            Ok(count) => self.set_status(format!("설정과 그림 {count}개를 내보냈습니다. 문구와 매크로도 그대로 들어 있으니 남에게 줄 때는 주의하세요.")),
+            Err(e) => self.error("내보내지 못했습니다", &e),
+        }
+    }
+
+    fn import(&self) {
+        if self.busy.get() || self.updater_open() {
+            return;
+        }
+        let Some(path) = open_file(self.hwnd, "설정 가져오기", "설정 백업\0*.zip\0") else { return };
+        let text = "버튼, 테마, 홈 배열, 조명, 키 설정, 매크로와 보관한 그림이 모두 백업의 내용으로 바뀝니다. 지금 설정은 프로그램 폴더에 이름을 바꿔 남겨 둡니다.\n\n버튼은 누르면 바로 실행되므로 직접 만든 백업만 가져오세요.";
+        if ask(self.hwnd, "지금 설정을 백업으로 바꿀까요?", text, &["가져오기"]).is_none() {
+            return;
+        }
+        self.store();
+        let (settings, before) = match backup::load(&self.root, &path) {
+            Ok(loaded) => loaded,
+            Err(e) => return self.error("가져오지 못했습니다", &e),
+        };
+        *self.model.borrow_mut() = settings.clone();
+        *self.stored.borrow_mut() = settings;
+        self.menu.set(self.model.borrow().layout.order[0]);
+        self.macro_at.set(0);
+        self.refresh_all();
+        self.home_changed();
+        self.select(self.selected.get());
+        self.feed();
+        self.play_bars();
+        self.show_title();
+        self.show_page(self.page.get());
+        let kept = before.map_or(String::new(), |name| format!(" 전의 설정은 {name} 폴더에 있습니다."));
+        self.set_status(format!("설정을 가져왔습니다.{kept}"));
+        self.message("설정을 가져왔습니다", "키보드에도 넣으려면 필요한 것만 차례로 누르세요.\n\n· 버튼, 테마, 홈 배열: 키보드에 적용\n· 조명과 절전: 조명의 적용 버튼 두 개\n· 키 설정과 매크로: 키 설정 적용\n· 배경, 사진, GIF: 화면의 넣었던 그림 복원", MB_ICONINFORMATION);
     }
 
     /// 지금 화면에서 고른 버튼이나 홈 메뉴의 아이콘.
@@ -688,7 +806,7 @@ impl App {
             }
             Signal::Press(slot) => {
                 let row = self.model.borrow().rows[slot].clone();
-                self.run(slot, row);
+                self.run(slot, row, false);
             }
             Signal::Failed(problem) => {
                 self.set_status(problem.clone());
@@ -698,16 +816,24 @@ impl App {
         }
     }
 
-    fn run(&self, slot: usize, row: Row) {
+    /// `trying`이면 편집기에서 시험하는 것이다. 입력할 창으로 옮겨 갈 시간을 준다.
+    fn run(&self, slot: usize, row: Row, trying: bool) {
         let label = if row.name.trim().is_empty() { format!("{}번 버튼", KEYS[slot]) } else { row.name };
         match Target::parse(&row.target) {
             Ok(None) => self.set_status(format!("{label}에는 아직 실행 대상이 없습니다.")),
             Err(e) => self.set_status(format!("{label}: {e:#}")),
             Ok(Some(target)) => {
                 let poster = self.poster();
+                let wait = trying && target.types();
+                if wait {
+                    self.set_status("3초 뒤에 입력합니다. 입력할 창을 눌러 두세요.");
+                }
                 std::thread::spawn(move || {
                     launch::init_com();
-                    poster.send(Event::Launched(label, launch::open(&target)));
+                    if wait {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                    }
+                    poster.send(Event::Launched(label, launch::run(&target)));
                 });
             }
         }
@@ -770,7 +896,7 @@ impl App {
     /// 눌러도 열리지 않을 버튼을 알리는 말. 없으면 비어 있다.
     fn wrong_target(&self) -> String {
         let wrong: Vec<_> = self.model.borrow().rows.iter().zip(KEYS).filter(|(row, _)| Target::parse(&row.target).is_err()).map(|(_, key)| key).collect();
-        if wrong.is_empty() { String::new() } else { format!("숫자패드 {} 버튼은 실행 대상을 찾을 수 없어 눌러도 열리지 않습니다.", wrong.join(", ")) }
+        if wrong.is_empty() { String::new() } else { format!("숫자패드 {} 버튼은 실행 대상이 잘못되어 눌러도 동작하지 않습니다.", wrong.join(", ")) }
     }
 
     fn write_changes(&self, force: bool) {
@@ -818,6 +944,7 @@ impl App {
 
     // ── 키보드 화면 이미지 ──
     fn show_page(&self, page: Page) {
+        self.stop_catching();
         self.stop_recording();
         let before = self.client();
         self.page.set(page);
@@ -1269,7 +1396,13 @@ impl App {
                     self.on_signal(event);
                 }
             }
-            Event::Launched(name, Ok(())) => self.set_status(format!("실행했습니다: {name}")),
+            Event::Launched(name, Ok(done)) => {
+                self.set_status(format!("{done}: {name}"));
+                // 켜졌는지 꺼졌는지는 창을 닫아 둔 채로도 알아야 한다.
+                if done.starts_with("마이크") {
+                    tray_note(self.hwnd, done, &name);
+                }
+            }
             Event::Launched(name, Err(e)) => self.set_status(format!("{name} 실행 실패: {e:#}")),
             Event::Tile(slot, generation, result) => {
                 if generation != self.generations[slot].get() {
@@ -1522,18 +1655,17 @@ impl App {
                     self.redraw(CARD);
                 }
             }
-            BROWSE => {
-                let filter = "프로그램과 바로가기\0*.exe;*.lnk;*.url\0모든 파일\0*.*\0";
-                if let Some(path) = open_file(self.hwnd, "실행할 파일 선택", filter) {
-                    self.set_target(slot, &path);
-                }
-            }
+            BROWSE => tray_menu(self.hwnd, &(KINDS..).zip(KIND_NAMES).collect::<Vec<_>>()),
+            _ if (KINDS..KINDS + KIND_NAMES.len() as i32).contains(&id) => self.choose_kind((id - KINDS) as usize),
+            BACKUP => tray_menu(self.hwnd, &[(EXPORT, "설정 내보내기…"), (IMPORT, "설정 가져오기…")]),
+            EXPORT => self.export(),
+            IMPORT => self.import(),
             GLYPH => self.choose_glyph(),
             IMAGE => self.choose_image(),
             RESET => self.set_icon(String::new()),
             TEST => {
                 let row = self.model.borrow().rows[slot].clone();
-                self.run(slot, row);
+                self.run(slot, row, true);
             }
             AUTOSTART => {
                 let enable = !self.autostart.get();
@@ -2077,7 +2209,7 @@ impl App {
         theme.text(dc, Font::Bold, FG, (416, 118, 320, 26), &heading, DT_LEFT);
         theme.text(dc, Font::Small, MUTED, (728, 118, 120, 26), &format!("숫자패드 {}", KEYS[slot]), DT_RIGHT);
         theme.text(dc, Font::Small, MUTED, (416, 154, 432, 20), "이름", DT_LEFT);
-        theme.text(dc, Font::Small, MUTED, (416, 226, 432, 20), "실행 대상 (파일, 폴더, 웹 주소)", DT_LEFT);
+        theme.text(dc, Font::Small, MUTED, (416, 226, 432, 20), "실행 대상 (파일, 웹 주소, 단축키, 문구)", DT_LEFT);
         let kind = icon_kind(&icon, "아이콘 · 자동 (실행 대상의 아이콘)");
         theme.text(dc, Font::Small, MUTED, (416, 298, 432, 20), &kind, DT_LEFT);
         theme.text(dc, Font::Small, MUTED, IMAGE_HINT, IMAGE_HINT_TEXT, DT_LEFT);
@@ -2152,9 +2284,11 @@ impl App {
                 WM_RBUTTONUP => tray_menu(self.hwnd, &[(TRAY_OPEN, "열기"), (TRAY_EXIT, "끝내기")]),
                 _ => {}
             },
+            WM_RECORD if self.catching.borrow().is_some() => self.on_caught(wparam.0 as u8, lparam.0 != 0),
             WM_RECORD => self.on_recorded(wparam.0 as u8, lparam.0 != 0),
             // 다른 창으로 넘어가면 그 창에 입력할 수 있게 녹화를 끝낸다.
             WM_ACTIVATE if wparam.0 & 0xffff == 0 => {
+                self.stop_catching();
                 self.stop_recording();
                 return None;
             }
@@ -2391,6 +2525,7 @@ fn run() -> Result<()> {
             macro_at: Cell::new(0),
             exact: Cell::new(true),
             recording: RefCell::new(None),
+            catching: RefCell::new(None),
             feed: RefCell::new(None),
             report: RefCell::new(None),
             music: RefCell::new(None),

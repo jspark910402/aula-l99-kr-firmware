@@ -263,6 +263,25 @@ pub fn open_file(owner: HWND, title: &str, filter: &str) -> Option<PathBuf> {
     let ok = unsafe { GetOpenFileNameW(&mut dialog) }.as_bool();
     ok.then(|| path_from(&buffer))
 }
+/// 저장할 파일을 고른다. `extension`을 적지 않으면 붙인다.
+pub fn save_file(owner: HWND, title: &str, filter: &str, name: &str, extension: &str) -> Option<PathBuf> {
+    let (title, filter, extension) = (wide(title), wide(filter), wide(extension));
+    let mut buffer = vec![0u16; 32768];
+    name.encode_utf16().zip(&mut buffer).for_each(|(c, t)| *t = c);
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(extension.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_EXPLORER,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut dialog) }.as_bool();
+    ok.then(|| path_from(&buffer))
+}
 fn path_from(buffer: &[u16]) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());

@@ -93,6 +93,7 @@ fn shell_icon(target: &Target) -> Result<RgbaImage> {
 
 pub fn source(root: &Path, theme: &Theme, row: &Row) -> Result<Source> {
     let chosen = row.icon.as_str();
+    let line = |code| glyphs::draw(code, if theme.pixel { pixel::INK } else { theme.accent }, 44).map(Source::Image);
     if glyphs::is_id(chosen) {
         let (code, tint) = glyphs::parse(chosen).context("고른 아이콘을 알 수 없습니다. 다시 골라 주세요.")?;
         return Ok(Source::Image(glyphs::draw(code, tint.unwrap_or(if theme.pixel { pixel::INK } else { theme.accent }), 44)?));
@@ -105,6 +106,12 @@ pub fn source(root: &Path, theme: &Theme, row: &Row) -> Result<Source> {
     Ok(match target {
         None => Source::Empty,
         Some(Target::Web(_)) => Source::Web,
+        Some(Target::Many(all)) if matches!(all[0], Target::Web(_)) => Source::Web,
+        Some(Target::Many(all)) => shell_icon(&all[0]).map_or(Source::File, Source::Image),
+        Some(Target::Keys(_)) => line(0xE765)?,
+        Some(Target::Text(_)) => line(0xE70F)?,
+        Some(Target::Lock) => line(0xE72E)?,
+        Some(Target::Mic) => line(0xE720)?,
         Some(target) => shell_icon(&target).map_or(Source::File, Source::Image),
     })
 }

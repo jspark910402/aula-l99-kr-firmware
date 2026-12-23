@@ -1,4 +1,5 @@
 //! AULA L99 화면 편집기의 핵심 로직. UI(`main.rs`)와 분리해 장치 없이 시험할 수 있다.
+pub mod backup;
 pub mod clock;
 pub mod cut;
 pub mod deck;
@@ -22,6 +23,7 @@ pub mod panel;
 pub mod pixel;
 pub mod pixels;
 pub mod player;
+pub mod press;
 pub mod scene;
 pub mod serial;
 pub mod settings;

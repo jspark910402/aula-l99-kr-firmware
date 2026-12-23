@@ -129,7 +129,18 @@ fn modern_image_changes_only_known_ranges() {
             assert_eq!(before[row..row + 12], image[row..row + 12]);
             allowed.push((u32_at(&image, row), u32_at(&image, row + 8) & 0xff_ffff));
         }
+        // 시계판과 요일.
+        for icon in (534..541).chain([550]) {
+            let (at, len, ..) = picture(&image, TABLE + (bank * ICONS + icon) * 12).unwrap();
+            allowed.push((at, len));
+        }
     }
+    let clock = list(&image, PAGES + 26 * 12);
+    allowed.push((u32_at(&image, PAGES + 26 * 12), clock.len()));
+    // 바늘의 길이와 색만 다르다. 초침은 강조색이다.
+    let was = list(&before, PAGES + 26 * 12);
+    assert!((clock.len(), &clock[..11], &clock[29..]) == (was.len(), &was[..11], &was[29..]));
+    assert_eq!(clock[26..28], theme::rgb565(theme::ACCENTS[0]).to_le_bytes());
     // 메뉴 자료는 홈 버튼 칸(11개)을 더하기 전의 표에 맞춰져 있어, 표의 뒤쪽은 그만큼 밀린다.
     let moved = |at: usize| if (TABLE..TABLE + ICONS * 24).contains(&at) { 11 * 12 } else { 0 };
     allowed.extend(modern::menus().unwrap().iter().map(|(at, _, body)| (*at, body.len() + moved(*at))));
@@ -181,6 +192,9 @@ fn modern_menus_keep_behaviour_and_other_pictures() {
         let (display, len) = (u32_at(&image, row), u16s(&image[row + 4..row + 6])[0] as usize);
         for (kind, at, size) in records(&original, display, len, 5) {
             assert_eq!(image[at - 5..at + 2], original[at - 5..at + 2]);
+            if kind == 8 && page == 26 {
+                continue; // 시계의 바늘은 `modern_image_changes_only_known_ranges`가 확인한다.
+            }
             if kind != 3 {
                 assert!(image[at + 6..at + size] == original[at + 6..at + size]);
                 assert!(kind == 5 || image[at..at + size] == original[at..at + size]);
@@ -209,7 +223,8 @@ fn modern_menus_keep_behaviour_and_other_pictures() {
     for row in rows {
         let Some((at, len, ..)) = picture(&image, row) else { continue };
         // 534번(영어 일요일)은 새 그림이 우연히 원래 자리에 같은 크기로 들어간다.
-        let in_place = [534, 560].iter().any(|i| row == icons + i * 12 || row == icons + (ICONS + i) * 12);
+        // 요일과 시계판은 제자리에서 색을 바꾼다.
+        let in_place = (534..541).chain([550, 560]).any(|i| row == icons + i * 12 || row == icons + (ICONS + i) * 12);
         if image[row..row + 12] == original[row..row + 12] && !in_place && !popup.contains(&row) {
             assert!(image[at..at + len] == original[at..at + len], "{row:#x}");
         }
@@ -495,7 +510,7 @@ fn background(data: &[u8], row: usize) -> Option<image::RgbaImage> {
     let (at, w, h) = (u32_at(data, row), u16s(&data[row + 4..row + 8])[0], u16s(&data[row + 4..row + 8])[1]);
     let rgb = |c: u16| image::Rgba([((c >> 11) as u32 * 255 / 31) as u8, ((c >> 5 & 63) as u32 * 255 / 63) as u8, ((c & 31) as u32 * 255 / 31) as u8, 255]);
     let colors: Vec<u16> = match data[row + 11] {
-        1 => u16s(&data[at..at + w as usize * h as usize * 2]),
+        0 | 1 => u16s(&data[at..at + w as usize * h as usize * 2]),
         3 => {
             let palette = u16s(&data[at + 16..at + 528]);
             assert!(data[at..].starts_with(b"LT") && u32_at(data, at + 8) == u32_at(data, row + 8) & 0xff_ffff);
@@ -523,15 +538,19 @@ fn pixel_scenes_replace_every_inner_screen() {
     assert!(image[layout::OURS..scene::PLACE.start] == before[layout::OURS..scene::PLACE.start] && image[scene::PLACE.end..] == before[scene::PLACE.end..]);
     assert!(scene::install(&mut image.clone(), &from, &theme, &Home::default()).is_err(), "두 번 넣지 않는다");
 
-    let mut sheet = image::RgbaImage::from_pixel(328 * 7, 488 * 3, image::Rgba([90, 90, 90, 255]));
-    for (n, page) in [4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30, 19, 21, 22, 23, 6, 7, 27, 2].into_iter().enumerate() {
+    let mut sheet = image::RgbaImage::from_pixel(328 * 8, 488 * 3, image::Rgba([90, 90, 90, 255]));
+    for (n, page) in [4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30, 19, 21, 22, 23, 6, 7, 27, 2, 26].into_iter().enumerate() {
         let row = pages + page * 12;
         let mut screen = background(&image, backs + page * 12).unwrap_or_else(|| image::RgbaImage::from_pixel(320, 480, image::Rgba([60, 120, 160, 255])));
         let mut draw = |icon: usize, x: u32, y: u32, fresh: bool| {
             let (at, len, w, h) = picture(&image, table + (total + icon) * 12).unwrap();
             assert!(x + w as u32 <= screen.width() && y + h as u32 <= screen.height(), "{page} {icon}");
             assert!(!fresh || scene::PLACE.contains(&at), "{page}번 화면의 {icon}번 그림을 바꾸지 않았다");
-            pixels::over(&mut screen, &pixels::decode(&image[at..at + len], w as u32, h as u32), x, y);
+            let row = table + (total + icon) * 12;
+            // 시계판만 투명도가 없는 형식이다.
+            assert_eq!(image[row + 11], if icon == 550 { 0 } else { 2 });
+            let art = if icon == 550 { background(&image, row).unwrap() } else { pixels::decode(&image[at..at + len], w as u32, h as u32) };
+            pixels::over(&mut screen, &art, x, y);
         };
         let mut rest = list(&image, row);
         while !rest.is_empty() {
@@ -542,6 +561,18 @@ fn pixel_scenes_replace_every_inner_screen() {
                 draw(v[3] as usize, v[1] as u32, v[2] as u32, ![310, 312, 313].contains(&v[3]) && v[3] < 569);
             } else if one[0] == 3 && v[3] as usize >= total - 3 * 19 {
                 draw(v[3] as usize + 12, v[1] as u32, v[2] as u32, false);
+            }
+            // 날짜: 숫자와 요일의 그림이 이어진 구간. 계산 결과: 판의 안쪽. 시계: 판의 그림과 바늘 세 개.
+            if one[0] == 6 && page == 26 {
+                assert_eq!(v[2..4], [520, 540]);
+                draw(if one[13] == 7 { 536 } else { 522 }, v[0] as u32, v[1] as u32, true);
+            } else if one[0] == 1 && page == 22 {
+                assert_eq!(v[2..6], [26, 88, 292, 132]);
+            } else if one[0] == 8 && page == 26 {
+                draw(v[2] as usize, v[0] as u32, v[1] as u32, true);
+                for hand in one[11..29].chunks_exact(6) {
+                    assert!(hand[0] < 100 && hand[2] <= 8 && hand[3] == hand[4] && hand[5] == 0);
+                }
             }
             rest = next;
         }
@@ -567,7 +598,7 @@ fn pixel_scenes_replace_every_inner_screen() {
             }
             (rest, old) = (&rest[size..], &old[size..]);
         }
-        pixels::over(&mut sheet, &screen, n as u32 % 7 * 328, n as u32 / 7 * 488);
+        pixels::over(&mut sheet, &screen, n as u32 % 8 * 328, n as u32 / 8 * 488);
     }
     let last = (scene::PLACE).rev().find(|at| image[*at] != 0).unwrap();
     println!("안쪽 화면 그림 {:.1} MB", (last - scene::PLACE.start) as f64 / (1 << 20) as f64);
@@ -580,14 +611,18 @@ fn pixel_scenes_replace_every_inner_screen() {
 #[test]
 fn pixel_previews_are_drawn() {
     let from = std::env::var("L99_SCENE_ROOT").map_or_else(|_| root(), PathBuf::from);
-    let mut sheet = image::RgbaImage::new(328 * 6, 480);
-    for (n, name) in ["settings", "lighting", "calculator", "music", "live", "panel"].into_iter().enumerate() {
+    let mut sheet = image::RgbaImage::new(328 * 7, 480);
+    for (n, name) in ["settings", "lighting", "calculator", "music", "live", "panel", "clock"].into_iter().enumerate() {
         let im = scene::preview(&from, &Theme::dots(), name).unwrap();
         assert_eq!(im.dimensions(), (320, 480));
         assert!(im.pixels().all(|p| p[3] == 255));
         pixels::over(&mut sheet, &im, n as u32 * 328, 0);
     }
     if let Ok(path) = std::env::var("L99_PREVIEWS") {
+        for (n, (a, c, b)) in [(0, 0, 0), (3, 5, 5), (5, 3, 3), (7, 4, 4)].into_iter().enumerate() {
+            let theme = Theme { accent: theme::ACCENTS[a], card: theme::CARDS[c], background: theme::BACKGROUNDS[b], pixel: false };
+            pixels::over(&mut sheet, &l99::clock::preview(&theme).unwrap(), n as u32 * 328, 0);
+        }
         sheet.save(path).unwrap();
     }
 }

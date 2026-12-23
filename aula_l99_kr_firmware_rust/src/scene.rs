@@ -2,7 +2,7 @@
 //!
 //! 움직이지 않는 글자는 배경에 함께 그리고, 값에 따라 바뀌는 그림만 따로 넣는다. 누르는 자리와 하는 일은
 //! 그대로다. 펌웨어가 흰색으로 쓰는 숫자와 글자가 놓이는 곳은 남색 판으로 받친다.
-use crate::{home::{self, Home, Place}, layout::{OURS, crc, u16_at, u32_at}, media, modern, pixel::{self, CREAM, FAINT, INK, fill, fit, frame, notched, stamp}, pixels::over, player, text, theme::{Color, Theme, rgb565}};
+use crate::{clock::{self, Hand}, home::{self, Home, Place}, layout::{OURS, crc, u16_at, u32_at}, media, modern, pixel::{self, CREAM, FAINT, INK, fill, fit, frame, notched, stamp}, pixels::over, player, text, theme::{Color, Theme, rgb565}};
 use anyhow::{Context, Result, ensure};
 use image::{Rgba, RgbaImage, imageops::{self, FilterType}};
 use std::{ops::Range, path::Path};
@@ -38,6 +38,21 @@ const PLAY: [&str; 9] = ["#.....##.##", "##....##.##", "###...##.##", "####..##.
 const ERASE: [&str; 7] = ["..########", ".##.####.#", "####.##.##", "#####..###", "####.##.##", ".##.####.#", "..########"];
 const SUN: [&str; 9] = ["....#", ".#..#..#", "...###", "..#####", "#########", "..#####", "...###", ".#..#..#", "....#"];
 const CABLE: [&str; 7] = ["...#", "..###", "...#.#", ".#.#.#", ".#.###", ".###", "...#"];
+
+/// 시계 화면의 날짜에 쓰는 숫자와 빗금.
+const DIGITS: [[&str; 7]; 11] = [
+    [".###", "#...#", "#...#", "#...#", "#...#", "#...#", ".###"], ["..#", ".##", "..#", "..#", "..#", "..#", ".###"],
+    [".###", "#...#", "....#", "...#", "..#", ".#", "#####"], [".###", "#...#", "....#", "..##", "....#", "#...#", ".###"],
+    ["...#", "..##", ".#.#", "#..#", "#####", "...#", "...#"], ["#####", "#", "####", "....#", "....#", "#...#", ".###"],
+    [".###", "#", "#", "####", "#...#", "#...#", ".###"], ["#####", "....#", "...#", "...#", "..#", "..#", "..#"],
+    [".###", "#...#", "#...#", ".###", "#...#", "#...#", ".###"], [".###", "#...#", "#...#", ".####", "....#", "....#", ".###"],
+    ["....#", "...#", "...#", "..#", ".#", ".#", "#"],
+];
+const WEEK: [&str; 7] = ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"];
+/// 시계의 남색 시침과 분침, 빨간 초침. 색의 두 바이트가 같다.
+const HANDS: [Hand; 3] = [Hand(50, 8, 8, 0x0808), Hand(72, 8, 4, 0x0808), Hand(84, 12, 2, 0xe0e0)];
+/// 계산 결과의 자리(왼쪽, 위, 오른쪽, 아래). 판의 테두리 안에 20자가 들어간다.
+const RESULT: [u16; 4] = [26, 88, 292, 132];
 
 /// 화면 하나에 넣을 것.
 pub struct Scene {
@@ -463,7 +478,7 @@ impl Art<'_> {
     fn calculator(&self) -> Result<Scene> {
         let mut im = self.canvas("홈", "계산기", "계산기", 80)?;
         self.dark(&mut im, (12, 80, 296, 58));
-        let mut scene = self.scene(22, im);
+        let mut scene = self.scene(CALCULATOR, im);
         for (i, name) in CALC.iter().enumerate() {
             let (column, line) = match i { 0..15 => (i % 4 - (i >= 15) as usize, i / 4), 15 => (0, 4), 16 => (2, 4), _ => (3, 3) };
             let size = match *name { "0" => (129, 62), "=" => (62, 129), _ => ([62, 62, 63, 62][column], 62) };
@@ -473,6 +488,68 @@ impl Art<'_> {
             scene.shown.push((400 + 2 * i, [19, 94, 169, 245][column], [141, 210, 279, 348, 418][line]));
         }
         Ok(scene)
+    }
+
+    /// 시계 화면. 날짜와 바늘은 펌웨어가 그린다.
+    fn clock(&self) -> Result<Scene> {
+        let mut im = self.meadow.clone();
+        self.cream(&mut im, (66, 32, 188, 88));
+        let figure = fit(&pixel::figure(self.root, pixel::ALARM)?, (120, 84), 3);
+        pixel::grass(&mut im, (160, 456), (figure.width() / 2 + 8, 10));
+        over(&mut im, &figure, 160 - figure.width() / 2, 462 - figure.height());
+
+        // 판의 둘레와 화면의 배경이 이어지게 색을 먼저 줄인다.
+        let im = media::reduce(&im);
+        let (w, h) = clock::SIZE;
+        let (cx, cy) = (w as i32 / 2, h as i32 / 2);
+        let mut dial = imageops::crop_imm(&im, clock::AT.0, clock::AT.1, w, h).to_image();
+        // 점 하나가 2픽셀이다.
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let color = match ((x as i32 + 1 - cx) as f32).hypot((y as i32 + 1 - cy) as f32) {
+                    far if far > 108.0 => continue,
+                    far if far > 104.0 || (99.0..101.5).contains(&far) => INK,
+                    _ => CREAM,
+                };
+                fill(&mut dial, (x, y, 2, 2), color);
+            }
+        }
+        let spot = |hour: u32, far: f32| {
+            let (sin, cos) = (hour as f32 * std::f32::consts::TAU / 12.0).sin_cos();
+            ((cx as f32 + far * sin).round() as u32, (cy as f32 - far * cos).round() as u32)
+        };
+        for hour in (1..12).filter(|hour| hour % 3 > 0) {
+            for far in [84.0, 88.0, 92.0] {
+                let (x, y) = spot(hour, far);
+                fill(&mut dial, (x / 2 * 2 - 2, y / 2 * 2 - 2, 4, 4), INK);
+            }
+        }
+        for (hour, name) in [(3, "3"), (6, "6"), (9, "9")] {
+            say_big(&mut dial, name, spot(hour, 82.0), INK)?;
+        }
+        let (x, y) = spot(12, 82.0);
+        match pixel::own(self.root, pixel::BALL)? {
+            Some(ball) => {
+                let ball = fit(&ball, (30, 30), 2);
+                over(&mut dial, &ball, x - ball.width() / 2, y - ball.height() / 2);
+            }
+            None => say_big(&mut dial, "12", (x, y), INK)?,
+        }
+        let mut icons = vec![(clock::ICON, dial)];
+        for i in 0..14 {
+            let mut one = RgbaImage::new(13, 19);
+            stamp(&mut one, &DIGITS[i.min(10)], (1, 2), 2, INK);
+            icons.push((520 + i, one));
+        }
+        for (i, name) in WEEK.iter().enumerate() {
+            let mut one = RgbaImage::new(100, 20);
+            say(&mut one, name, (54, 10), 16, MIDDLE, INK)?;
+            icons.push((clock::WEEK + i, one));
+        }
+        // 미리보기에는 2026/12/23 수요일을 적는다.
+        let mut shown = vec![(clock::ICON, clock::AT.0, clock::AT.1), (clock::WEEK + 3, clock::DAY.0, clock::DAY.1)];
+        shown.extend([2, 0, 2, 6, 10, 1, 2, 10, 2, 3].into_iter().zip(0..).map(|(digit, i)| (520 + digit, clock::DATE.0 + 13 * i, clock::DATE.1)));
+        Ok(Scene { icons, shown, ..self.scene(clock::PAGE, im) })
     }
 
     fn touchpad(&self) -> Result<Scene> {
@@ -530,6 +607,7 @@ impl Art<'_> {
 }
 
 const DECK: usize = 29;
+const CALCULATOR: usize = 22;
 
 /// 배경으로 쓰는 풀밭. 이미지가 없으면 키보드에 넣은 배경, 그것도 없으면 하늘과 풀밭을 그린다.
 fn meadow(root: &Path) -> Result<RgbaImage> {
@@ -552,7 +630,7 @@ fn scenes(art: &Art, old: Option<&RgbaImage>) -> Result<Vec<Scene>> {
         art.settings()?, art.connection()?, art.choice(8, "운영체제", 89, &["Windows", "Mac"])?,
         art.choice(9, "폴링레이트", 92, &["높음", "보통", "낮음"])?, art.choice(10, "디바운스 시간", 92, &["높음", "보통", "낮음"])?,
         art.date()?, art.timer()?, art.sound()?, art.choice(14, "언어 선택", 102, &["영어", "한국어"])?, art.about()?,
-        art.display(old)?, art.lights()?, art.music()?, art.live()?, art.numpad()?, art.calculator()?, art.touchpad()?, art.deck()?,
+        art.display(old)?, art.lights()?, art.music()?, art.live()?, art.numpad()?, art.calculator()?, art.touchpad()?, art.clock()?, art.deck()?,
         art.notice(6, (280, 133), 85, (253, 124), &[(22, "연결 실패", 16), (50, "기기 전원과 연결 거리를 확인하세요", 12), (98, "확인", 16)], Some(78))?,
         art.notice(7, (280, 163), 84, (166, 85), &[(12, "연결 성공", 16), (72, "확인", 16)], Some(112))?,
         art.notice(27, (276, 60), 554, (170, 20), &[(10, "색상 변경 불가", 16)], None)?,
@@ -568,11 +646,15 @@ pub fn preview(root: &Path, theme: &Theme, name: &str) -> Result<RgbaImage> {
         "calculator" => art.calculator(),
         "music" => art.music(),
         "live" => art.live(),
+        "clock" => art.clock(),
         _ => art.deck(),
     }?;
     let mut im = scene.compose();
     if name == "music" {
         player::draw_bars(theme, &mut im, &[22, 35, 58, 70, 52, 34, 45, 66, 82, 60, 40, 30, 48, 60, 36, 20, 10]);
+    }
+    if name == "clock" {
+        clock::draw_hands(&mut im, HANDS);
     }
     Ok(im)
 }
@@ -648,10 +730,10 @@ pub fn install(data: &mut [u8], root: &Path, theme: &Theme, home: &Home) -> Resu
         if !seen.insert(icon) {
             continue;
         }
-        let body = modern::encode(&im);
+        let (body, kind) = if icon == clock::ICON { (clock::encode(&im), 0) } else { (modern::encode(&im), 2) };
         let at = add(data, &body)?;
         for bank in 0..2 {
-            describe(data, table + (bank * icons + icon) * 12, at, im.dimensions(), body.len(), 2)?;
+            describe(data, table + (bank * icons + icon) * 12, at, im.dimensions(), body.len(), kind)?;
         }
     }
     let stamp = crc(&data[PLACE.start..end]);
@@ -678,6 +760,12 @@ fn rearrange(data: &mut [u8], row: usize, scene: &Scene) -> Result<()> {
                 put(&mut element, 7, &[x as u16, y as u16].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
                 moved[i] += 1;
             }
+        }
+        if element[0] == 1 && scene.page == CALCULATOR {
+            put(&mut element, 9, &RESULT.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        }
+        if element[0] == 8 && scene.page == clock::PAGE {
+            clock::aim(&mut element, HANDS)?;
         }
         out.extend(element);
     }

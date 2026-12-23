@@ -129,21 +129,27 @@ pub(crate) fn frame(im: &mut RgbaImage, (x, y, w, h): home::Place, face: Color, 
     }
 }
 
-/// 홈 버튼: 풀 그림자 위의 캐릭터와 이름표.
-pub fn button(menu: usize, icon: &Source, (w, h): (u32, u32)) -> Result<RgbaImage> {
-    let mut im = RgbaImage::new(w, h);
-    let plate = if h > 80 { 22 } else { 20 };
-    let room = h - plate - 2;
-    let (rx, ry) = ((w.min(92) / 2 - 6) as i32, (room / 9).max(3) as i32);
-    let (cx, cy) = ((w / 2) as i32, room as i32 - ry);
+/// 가운데가 (cx, cy)인 납작한 풀 그림자.
+pub(crate) fn grass(im: &mut RgbaImage, (cx, cy): (u32, u32), (rx, ry): (u32, u32)) {
+    let (cx, cy, rx, ry) = (cx as i32, cy as i32, rx as i32, ry as i32);
     for (shrink, color) in [(0, GRASS[0]), (2, GRASS[1])] {
         let (a, b) = (rx - 2 * shrink, ry - shrink / 2);
         for y in -b..=b {
             // 두 점씩 묶어 가장자리도 도트로 보이게 한다.
             let half = (a as f32 * (1.0 - (y as f32 / (b as f32 + 0.5)).powi(2)).sqrt()) as i32 / 2 * 2;
-            fill(&mut im, ((cx - half) as u32, (cy + y) as u32, 2 * half as u32, 1), color);
+            fill(im, ((cx - half) as u32, (cy + y) as u32, 2 * half as u32, 1), color);
         }
     }
+}
+
+/// 홈 버튼: 풀 그림자 위의 캐릭터와 이름표.
+pub fn button(menu: usize, icon: &Source, (w, h): (u32, u32)) -> Result<RgbaImage> {
+    let mut im = RgbaImage::new(w, h);
+    let plate = if h > 80 { 22 } else { 20 };
+    let room = h - plate - 2;
+    let ry = (room / 9).max(3);
+
+    grass(&mut im, (w / 2, room - ry), (w.min(92) / 2 - 6, ry));
     // 조금 큰 그림은 줄이지 않고 발끝을 이름표 뒤에 둔다.
     const BEHIND: u32 = 6;
     let (space, most) = ((w - 4, room + BEHIND), if h > 80 { 3 } else { 2 });

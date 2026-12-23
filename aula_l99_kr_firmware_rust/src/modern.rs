@@ -2,7 +2,7 @@
 //!
 //! 제조사 화면에 쓰인 요소(ARGB4444·LT 압축 그림, 그림 위젯, 터치 버튼)만 쓰고, 제조사
 //! 원본에서 비어 있는 공간에 새 화면을 더한다. 주소와 원래 값이 예상과 다르면 중단한다.
-use crate::{home::{self, BAR_AT, Home}, icons::Source, launch::Target, layout::{BASE, CAPACITY, u16_at, u32_at}, pixels::{self, over}, settings::Row, text, theme::{Theme, rgb565}};
+use crate::{clock, home::{self, BAR_AT, Home}, icons::Source, launch::Target, layout::{BASE, CAPACITY, u16_at, u32_at}, pixels::{self, over}, settings::Row, text, theme::{Theme, rgb565}};
 use anyhow::{Context, Result, ensure};
 use image::{Rgba, RgbaImage};
 use std::io::{Cursor, Read};
@@ -23,7 +23,7 @@ const PANEL_AT: usize = 0xA4_4000;
 const PANEL_END: usize = 0xA4_A000;
 /// 배경색을 골랐을 때 쓰는 단색 배경과 그것을 깔 화면. 홈(1~3번)은 사용자 배경 그림을 그대로 둔다.
 const PLAIN_AT: usize = 0xA7_F000;
-pub const PLAIN_PAGES: [usize; 9] = [4, 8, 9, 10, 11, 14, 18, 21, 22];
+pub const PLAIN_PAGES: [usize; 10] = [4, 8, 9, 10, 11, 14, 18, 21, 22, clock::PAGE];
 /// 알람 화면 두 개의 구성.
 const ALARM_AT: usize = PLAIN_AT + 0x800;
 const END: usize = 0xA8_0000;
@@ -183,7 +183,7 @@ fn touch_button(x: u16, y: u16, w: u16, h: u16, code: u16, page: u16) -> Vec<u8>
     out
 }
 
-const MISMATCH: &str = "새 디자인을 적용할 수 없는 화면 파일입니다.";
+pub(crate) const MISMATCH: &str = "새 디자인을 적용할 수 없는 화면 파일입니다.";
 
 /// 화면 하나의 표시 요소와 터치 영역.
 fn page(data: &[u8], page: usize) -> Result<[Vec<u8>; 2]> {
@@ -193,6 +193,21 @@ fn page(data: &[u8], page: usize) -> Result<[Vec<u8>; 2]> {
     };
     let row = PAGES + page * 12;
     Ok([list(row)?, list(row + 6)?])
+}
+
+/// 화면의 표시 요소가 있는 자리.
+pub(crate) fn display(data: &[u8], page: usize) -> Result<std::ops::Range<usize>> {
+    let row = PAGES + page * 12;
+    let at = u32_at(data, row)?;
+    Ok(at..at + u16_at(data, row + 4)? as usize)
+}
+
+/// 압축하지 않은 그림의 자리와 크기. `kind`는 0이 RGB565, 2가 ARGB4444다.
+pub(crate) fn raw_picture(data: &[u8], bank: usize, icon: usize, kind: u32) -> Result<(usize, (u32, u32))> {
+    let row = TABLE_AT + (bank * ICONS + icon) * 12;
+    let (at, w, h) = (u32_at(data, row)?, u16_at(data, row + 4)? as u32, u16_at(data, row + 6)? as u32);
+    ensure!(u32_at(data, row + 8)? == (w * h * 2 | kind << 24) as usize, MISMATCH);
+    Ok((at, (w, h)))
 }
 
 /// 표시 요소를 하나씩 나눈다: 5바이트 머리(마지막이 길이)와 내용.
@@ -347,6 +362,8 @@ pub fn patch(data: &mut [u8], theme: &Theme, home: &Home) -> Result<()> {
             data[row + 8..row + 12].copy_from_slice(&(plain.len() as u32 | 3 << 24).to_le_bytes());
         }
     }
+
+    clock::install(data, theme)?;
 
     // 아래 막대: 같은 크기의 그림을 제자리에서 교체한다.
     let art = [(0, BAR_ICON as usize, home::bar(theme, home, None)?), (1, BAR_ICON as usize, home::bar(theme, home, None)?)];

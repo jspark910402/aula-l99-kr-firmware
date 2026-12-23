@@ -11,7 +11,7 @@ mod ui;
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
 use l99::{
-    cut::Cut,
+    clock, cut::Cut,
     live, monitor::Load, music, title, weather::{self, SKIES},
     deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel, pixel, scene,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
@@ -134,10 +134,10 @@ const REMAP: &[Page] = &[Page::Keys];
 const DESIGN: &[Page] = &[Page::Deck, Page::Home, Page::Theme];
 const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::Light, Page::Keys, Page::Macro, Page::Live];
 /// 테마 화면에서 미리 볼 키보드 화면. `VIEW + 순서`가 버튼 번호다.
-const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator", "music", "live"];
+const VIEWS: [&str; 8] = ["home", "panel", "settings", "lighting", "calculator", "music", "live", "clock"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 74] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 75] = [
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 20, 84, 42)),
     (PAGE_DECK, ALL, "바로가기", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -172,13 +172,14 @@ const CONTROLS: [(i32, &[Page], &str, Area); 74] = [
     (SEND_MAP, REMAP, "키 설정 적용", (728, 734, 140, 38)),
     (SEND_POWER, LIGHT, "절전·응답 속도 적용", (396, 540, 170, 38)),
     (SEND_LIGHT, LIGHT, "조명 적용", (728, 540, 140, 38)),
-    (VIEW, THEME, "홈", (416, 346, 52, 36)),
-    (VIEW + 1, THEME, "바로가기", (476, 346, 72, 36)),
-    (VIEW + 2, THEME, "설정", (556, 346, 52, 36)),
-    (VIEW + 3, THEME, "조명", (616, 346, 52, 36)),
-    (VIEW + 4, THEME, "계산기", (676, 346, 52, 36)),
-    (VIEW + 5, THEME, "음악", (736, 346, 52, 36)),
-    (VIEW + 6, THEME, "실시간", (796, 346, 52, 36)),
+    (VIEW, THEME, "홈", (416, 346, 46, 36)),
+    (VIEW + 1, THEME, "바로가기", (468, 346, 68, 36)),
+    (VIEW + 2, THEME, "설정", (542, 346, 46, 36)),
+    (VIEW + 3, THEME, "조명", (594, 346, 46, 36)),
+    (VIEW + 4, THEME, "계산기", (646, 346, 46, 36)),
+    (VIEW + 5, THEME, "음악", (698, 346, 46, 36)),
+    (VIEW + 6, THEME, "실시간", (750, 346, 46, 36)),
+    (VIEW + 7, THEME, "시계", (802, 346, 46, 36)),
     (PIXEL, THEME, "도트 테마", (640, 58, 104, 34)),
     (PIXEL_FOLDER, THEME, "이미지 폴더", (752, 58, 116, 34)),
     (THEME_RESET, THEME, "기본 색으로", (396, 540, 110, 38)),
@@ -1689,7 +1690,11 @@ impl App {
     /// 안쪽 화면의 미리보기.
     fn theme_image(&self, name: &str) -> Result<RgbaImage> {
         let theme = self.model.borrow().theme;
-        if theme.pixel { scene::preview(&self.root, &theme, name) } else { theme.image(name) }
+        match name {
+            _ if theme.pixel => scene::preview(&self.root, &theme, name),
+            "clock" => clock::preview(&theme),
+            _ => theme.image(name),
+        }
     }
 
     fn compose_screen(&self) -> Result<RgbaImage> {

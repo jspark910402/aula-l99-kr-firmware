@@ -11,16 +11,31 @@ pub struct Live {
     pub status: bool,
     /// 날씨를 받을 지역. 없으면 날씨를 받지 않는다.
     pub city: Option<String>,
-    /// 음악 막대를 움직이는가.
+    /// 화면의 음악 막대를 움직이는가.
     pub music: bool,
-    /// 막대가 움직이는 동안의 조명 색. `music::COLORS`에 있는 값이다.
+    /// 조명을 음악에 맞춰 움직이는가. 예전 설정에는 없고, 그때는 막대와 함께 움직였다.
+    pub light: Option<bool>,
+    /// 음악에 맞춰 움직이는 조명 색. `music::COLORS`에 있는 값이다.
     pub bars: u8,
     /// 노래 제목을 보여 주는가.
     pub title: bool,
 }
 impl Default for Live {
     fn default() -> Self {
-        Self { status: false, city: None, music: false, bars: 4, title: false } // 4는 제조사 프로그램의 처음 색
+        Self { status: false, city: None, music: false, light: None, bars: 4, title: false } // 4는 제조사 프로그램의 처음 색
+    }
+}
+
+impl Live {
+    pub fn lights(&self) -> bool {
+        self.light.unwrap_or(self.music)
+    }
+
+    /// 막대와 조명 가운데 하나만 바꾼다. 다른 쪽은 그대로다.
+    pub fn switch(&mut self, bars: bool) {
+        let light = self.lights();
+        self.light = Some(light ^ !bars);
+        self.music ^= bars;
     }
 }
 
@@ -119,6 +134,19 @@ pub fn status(city: Option<String>, report: impl Fn(Report) + Send + 'static) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bars_and_lights_switch_apart() {
+        let mut live: Live = serde_json::from_str(r#"{"music":true,"bars":6}"#).unwrap();
+        assert!(live.music && live.lights(), "예전 설정은 함께 켜져 있다");
+        live.switch(false);
+        assert!(live.music && !live.lights());
+        live.switch(true);
+        assert!(!live.music && !live.lights());
+        live.switch(false);
+        assert!(!live.music && live.lights());
+        assert!(!Live::default().lights());
+    }
 
     #[test]
     fn worker_stops_when_dropped() {

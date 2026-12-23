@@ -77,6 +77,7 @@ const CITY: i32 = 171;
 const MUSIC_ON: i32 = 172;
 const MUSIC_COLOR: i32 = 173;
 const TITLE_ON: i32 = 174;
+const LAMP_ON: i32 = 175;
 const MACRO_NAME: i32 = 180;
 const RECORD: i32 = 181;
 const UNDO: i32 = 182;
@@ -137,7 +138,7 @@ const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::
 const VIEWS: [&str; 8] = ["home", "panel", "settings", "lighting", "calculator", "music", "live", "clock"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 75] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 76] = [
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 20, 84, 42)),
     (PAGE_DECK, ALL, "바로가기", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -162,8 +163,9 @@ const CONTROLS: [(i32, &[Page], &str, Area); 75] = [
     (KEY_MACRO, REMAP, "매크로", (540, 312, 104, 32)),
     (STATUS_ON, LIVE, "보내기", (758, 114, 90, 34)),
     (CITY, LIVE, "지역", (758, 188, 90, 34)),
-    (MUSIC_COLOR, LIVE, "조명 색", (660, 262, 90, 34)),
-    (MUSIC_ON, LIVE, "움직이기", (758, 262, 90, 34)),
+    (MUSIC_COLOR, LIVE, "조명 색", (648, 262, 74, 34)),
+    (MUSIC_ON, LIVE, "막대", (730, 262, 55, 34)),
+    (LAMP_ON, LIVE, "조명", (793, 262, 55, 34)),
     (TITLE_ON, LIVE, "보여 주기", (758, 336, 90, 34)),
     (KEY_OFF, REMAP, "사용 안 함", (652, 312, 104, 32)),
     (KEY_DEFAULT, REMAP, "원래대로", (764, 312, 104, 32)),
@@ -300,7 +302,7 @@ impl Drop for KeepAwake {
 
 /// 밝은 카드나 메뉴 위에 있는 버튼인가.
 fn on_panel(id: i32) -> bool {
-    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | MUSIC_COLOR | TITLE_ON | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
+    (VIEW..VIEW + VIEWS.len() as i32).contains(&id) || (EFFECT..SEND_LIGHT).contains(&id) || (COLUMN..=HIDE).contains(&id) || (MACRO_NAME..=MORE).contains(&id) || matches!(id, STATUS_ON | CITY | MUSIC_ON | LAMP_ON | MUSIC_COLOR | TITLE_ON | PAGE_LIVE | PAGE_MACRO | BROWSE | GLYPH | IMAGE | RESET | TEST | PAGE_DECK | PAGE_HOME | PAGE_THEME | PAGE_SCREEN | PAGE_LIGHT | PAGE_KEYS | PICK | TO_BACKGROUND | TO_PHOTO | TO_GIF | FILL | CONTAIN | CROP)
 }
 
 /// 패닉이 나도 화면이 "작업 중"에 머물지 않도록 오류로 바꾼다.
@@ -752,7 +754,8 @@ impl App {
             slots if slots.is_empty() => String::new(),
             slots => format!(" 이 편집기로 넣은 그림({})은 끝난 뒤 다시 넣을 수 있습니다.", keep::names(&slots)),
         };
-        let text = format!("키보드에 적용으로 고쳐지지 않을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.{kept}\n\n먼저 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끄세요. 그다음 업데이터를 열어 Start를 누르고, OK가 보일 때까지 케이블을 빼지 마세요. 실패해도 OK가 나올 수 있으니 끝나면 키보드 화면을 꼭 확인하세요.{}", self.wrong_target());
+        let warning = match self.wrong_target() { none if none.is_empty() => none, wrong => format!("\n\n{wrong}") };
+        let text = format!("키보드에 적용으로 고쳐지지 않을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.{kept}\n\n먼저 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끄세요. 그다음 업데이터를 열어 Start를 누르고, OK가 보일 때까지 케이블을 빼지 마세요. 실패해도 OK가 나올 수 있으니 끝나면 키보드 화면을 꼭 확인하세요.{warning}");
         if ask(self.hwnd, "제조사 업데이터로 화면 전체를 다시 넣을까요?", &text, &["업데이터 열기"]).is_none() {
             return;
         }
@@ -764,9 +767,10 @@ impl App {
         });
     }
 
+    /// 눌러도 열리지 않을 버튼을 알리는 말. 없으면 비어 있다.
     fn wrong_target(&self) -> String {
-        let wrong = self.model.borrow().rows.iter().position(|row| Target::parse(&row.target).is_err());
-        wrong.map_or(String::new(), |slot| format!("\n\n숫자패드 {} 버튼은 실행 대상을 찾을 수 없어 눌러도 열리지 않습니다.", KEYS[slot]))
+        let wrong: Vec<_> = self.model.borrow().rows.iter().zip(KEYS).filter(|(row, _)| Target::parse(&row.target).is_err()).map(|(_, key)| key).collect();
+        if wrong.is_empty() { String::new() } else { format!("숫자패드 {} 버튼은 실행 대상을 찾을 수 없어 눌러도 열리지 않습니다.", wrong.join(", ")) }
     }
 
     fn write_changes(&self, force: bool) {
@@ -1217,7 +1221,7 @@ impl App {
     fn live_changed(&self) {
         if self.page.get() == Page::Live {
             self.redraw(CARD);
-            for id in [STATUS_ON, MUSIC_ON, TITLE_ON] {
+            for id in [STATUS_ON, MUSIC_ON, LAMP_ON, TITLE_ON] {
                 unsafe { let _ = InvalidateRect(Some(self.control(id)), None, false); }
             }
         }
@@ -1234,17 +1238,19 @@ impl App {
         self.live_changed();
     }
 
-    /// 조명 색과 되돌릴 조명을 알려 준다.
+    /// 움직일 것과 조명 색, 되돌릴 조명을 알려 준다.
     fn tune(&self) {
         let model = self.model.borrow();
-        *self.tune.lock().unwrap() = (music::color(model.live.bars).1, model.keys);
+        *self.tune.lock().unwrap() = music::Tuned { bars: model.live.music, light: model.live.lights(), color: music::color(model.live.bars).1, keys: model.keys };
     }
 
     fn play_bars(&self) {
-        *self.music.borrow_mut() = None;
-        *self.music_state.borrow_mut() = None;
         self.tune();
-        if self.model.borrow().live.music {
+        let on = { let live = &self.model.borrow().live; live.music || live.lights() };
+        if !on {
+            *self.music.borrow_mut() = None;
+            *self.music_state.borrow_mut() = None;
+        } else if self.music.borrow().is_none() {
             let poster = self.poster();
             *self.music.borrow_mut() = Some(music::start(self.tune.clone(), move |state| poster.send(Event::Music(state))));
         }
@@ -1289,7 +1295,8 @@ impl App {
                     Ok(panel::Quick::ScreenOff) => return self.write_changes(false),
                     Ok(panel::Quick::NeedsScreenOff) => {
                         self.show();
-                        let text = format!("배열이나 테마처럼 화면이 켜진 동안에는 바꿀 수 없는 부분이 있습니다.\n\n적용 시작을 누른 다음, USB 모드에서 Fn+스페이스를 5초쯤 눌러 화면을 끄세요. 꺼지면 저절로 시작합니다. AULA 프로그램은 닫아 주세요.\n\n키보드와 다른 부분만 넣습니다. 넣어 둔 사진, GIF, 배경은 그대로입니다. 끝날 때까지 케이블을 빼지 마세요.{}", self.wrong_target());
+                        let warning = match self.wrong_target() { none if none.is_empty() => none, wrong => format!("\n\n{wrong}") };
+                        let text = format!("배열이나 테마처럼 화면이 켜진 동안에는 바꿀 수 없는 부분이 있습니다.\n\n적용 시작을 누른 다음, USB 모드에서 Fn+스페이스를 5초쯤 눌러 화면을 끄세요. 꺼지면 저절로 시작합니다. AULA 프로그램은 닫아 주세요.\n\n키보드와 다른 부분만 넣습니다. 넣어 둔 사진, GIF, 배경은 그대로입니다. 끝날 때까지 케이블을 빼지 마세요.{warning}");
                         if ask(self.hwnd, "이번에는 화면을 꺼야 합니다", &text, &["적용 시작"]).is_some() {
                             return self.write_changes(false);
                         }
@@ -1297,7 +1304,10 @@ impl App {
                     }
                     Ok(done) => {
                         self.set_progress(100.0);
-                        self.set_status(if done == panel::Quick::AlreadySame { "키보드에 이미 같은 화면이 들어 있습니다." } else { "버튼을 바꿨습니다. 바로 보이지 않으면 키보드에서 다른 화면에 갔다 오세요." });
+                        let text = if done == panel::Quick::AlreadySame { "키보드에 이미 같은 화면이 들어 있습니다." } else { "버튼을 바꿨습니다. 바로 보이지 않으면 키보드에서 다른 화면에 갔다 오세요." };
+                        // 화면을 켠 채로 넣으면 묻는 창이 없으므로 여기서 알린다.
+                        let wrong = self.wrong_target();
+                        self.set_status(if wrong.is_empty() { text.into() } else { format!("{text} {wrong}") });
                         self.show();
                     }
                     Err(e) => {
@@ -1581,11 +1591,16 @@ impl App {
                 self.model.borrow_mut().live.status ^= true;
                 self.feed();
             }
-            MUSIC_ON => {
-                let on = !self.model.borrow().live.music;
-                self.model.borrow_mut().live.music = on;
+            MUSIC_ON | LAMP_ON => {
+                self.model.borrow_mut().live.switch(id == MUSIC_ON);
                 self.play_bars();
-                self.set_status(if on { "키보드 홈에서 음악을 누르면 막대가 보입니다. 움직이는 동안 키보드 조명도 음악에 맞춰 바뀝니다." } else { "막대를 멈추고 조명을 되돌립니다." });
+                let (bars, light) = { let live = &self.model.borrow().live; (live.music, live.lights()) };
+                self.set_status(match (id, bars, light) {
+                    (MUSIC_ON, true, _) => "키보드 홈에서 음악을 누르면 막대가 보입니다.",
+                    (MUSIC_ON, ..) => "막대를 멈춥니다.",
+                    (_, _, true) => "소리가 나는 동안 키보드 조명이 음악에 맞춰 바뀝니다.",
+                    _ => "조명을 조명 메뉴에서 고른 값으로 되돌립니다.",
+                });
             }
             TITLE_ON => {
                 let on = !self.model.borrow().live.title;
@@ -1972,11 +1987,15 @@ impl App {
             Some(Ok(w)) => (format!("{} {}℃ (최고 {} · 최저 {}) · 습도 {}%", SKIES[w.sky as usize], w.now, w.high, w.low, w.humidity), GREEN),
         };
         theme.text(dc, Font::Small, color, (416, 216, 330, 36), &text, DT_WORDBREAK);
-        theme.text(dc, Font::Bold, FG, (416, 264, 236, 24), &format!("음악 막대 · 조명 {}", music::color(live.bars).0), DT_LEFT);
+        theme.text(dc, Font::Bold, FG, (416, 264, 236, 24), &if live.lights() { format!("음악 막대 · 조명 {}", music::color(live.bars).0) } else { "음악 막대와 조명".into() }, DT_LEFT);
         let (text, color) = match self.music_state.borrow().as_ref() {
-            _ if !live.music => ("꺼져 있습니다".into(), MUTED),
+            _ if !live.music && !live.lights() => ("꺼져 있습니다".into(), MUTED),
             None | Some(music::State::Waiting) => ("PC에서 소리가 나기를 기다립니다".into(), MUTED),
-            Some(music::State::Playing) => ("소리에 맞춰 움직이고 있습니다".into(), GREEN),
+            Some(music::State::Playing) => (match (live.music, live.lights()) {
+                (true, true) => "막대와 조명이 소리에 맞춰 움직입니다",
+                (true, false) => "막대만 소리에 맞춰 움직입니다",
+                _ => "조명만 소리에 맞춰 움직입니다",
+            }.into(), GREEN),
             Some(music::State::Stuck(e) | music::State::Failed(e)) => (e.clone(), ACCENT),
         };
         theme.text(dc, Font::Small, color, (416, 290, 236, 36), &text, DT_WORDBREAK);
@@ -2085,6 +2104,7 @@ impl App {
                 _ if (PLAY..PLAY + PLAYS.len() as i32).contains(&id) => self.model.borrow().macros.get(self.macro_at.get()).is_some_and(|m| m.play == PLAYS[(id - PLAY) as usize].0),
                 STATUS_ON => self.model.borrow().live.status,
                 MUSIC_ON => self.model.borrow().live.music,
+                LAMP_ON => self.model.borrow().live.lights(),
                 TITLE_ON => self.model.borrow().live.title,
                 EFFECT..SEND_LIGHT => self.key_selected(id),
                 _ if (COLUMN..COLUMN + 3).contains(&id) => self.model.borrow().layout.columns == COLUMNS[(id - COLUMN) as usize],

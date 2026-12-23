@@ -8,7 +8,7 @@ use windows::Win32::{Media::Audio::*, System::Com::*};
 
 /// 화면에 보이는 막대 수.
 pub const BARS: usize = 17;
-/// 막대가 움직이는 동안의 조명 색과 보내는 값. 화면의 막대는 테마 색으로 따로 그린다(`player`).
+/// 음악에 맞춰 움직이는 조명의 색과 보내는 값. 화면의 막대는 테마 색으로 따로 그린다(`player`).
 ///
 /// 이름은 제조사 프로그램의 것이 아니라 키보드에서 실제로 보이는 색이다. 제조사 목록의 0(초록·노랑·빨강),
 /// 2(거꾸로 무지개), 5(흰색)는 켜지지 않고 9(초록)는 8(노랑)과 똑같이 주황으로 보여 뺐다.
@@ -33,13 +33,23 @@ const FALL: u8 = 9;
 const QUIET: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(5);
 
-/// 막대 색과, 끝난 뒤 되돌릴 조명. 움직이는 중에 바꿀 수 있다.
-pub type Tune = Arc<Mutex<(u8, Keys)>>;
+/// 무엇을 움직일지. 움직이는 중에 바꿀 수 있다.
+#[derive(Clone, Copy, Default)]
+pub struct Tuned {
+    /// 화면의 막대.
+    pub bars: bool,
+    /// 키보드의 조명과 그 색.
+    pub light: bool,
+    pub color: u8,
+    /// 끝난 뒤 되돌릴 조명.
+    pub keys: Keys,
+}
+pub type Tune = Arc<Mutex<Tuned>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
     Playing,
-    /// 조명은 움직이지만 화면이 막대를 받지 못한다.
+    /// 소리는 듣지만 화면이 막대를 받지 못한다.
     Stuck(String),
     Waiting,
     Failed(String),
@@ -144,7 +154,7 @@ impl Ear {
     }
 }
 
-/// 막대를 움직이기 시작한다. 멈추면 막대를 내리고 조명을 되돌린다.
+/// 막대와 조명을 움직이기 시작한다. 멈추면 막대를 내리고 조명을 되돌린다.
 pub fn start(tune: Tune, report: impl Fn(State) + Send + 'static) -> Worker {
     Worker::start(move |stop| {
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -215,17 +225,19 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 fn play(stop: &Stop, tune: &Tune, tell: &mut impl FnMut(State)) -> Result<()> {
     let ear = Ear::open()?;
     let tuned = || *lock(tune);
-    let finish = |(bars, screen): (Bars, Screen)| {
-        let (color, keys) = tuned();
-        bars.finish(color, &keys);
+    let darken = |lamp: &mut Option<Bars>| if let Some(lamp) = lamp.take() {
+        let Tuned { color, keys, .. } = tuned();
+        lamp.finish(color, &keys);
+    };
+    let lower = |screen: &mut Option<Screen>| if let Some(screen) = screen.take() {
         screen.worker.finish();
     };
-    let mut bars: Option<(Bars, Screen)> = None;
+    let (mut lamp, mut screen): (Option<Bars>, Option<Screen>) = (None, None);
     let (mut sound, mut shown) = (vec![0.0; WINDOW], [0; BARS]);
     let (mut heard, mut checked) = (Instant::now(), Instant::now());
     tell(State::Waiting);
     let result = loop {
-        if !stop.wait(if bars.is_some() { FRAME.saturating_sub(keyboard::BARS_TIME) } else { FRAME }) {
+        if !stop.wait(if lamp.is_some() { FRAME.saturating_sub(keyboard::BARS_TIME) } else { FRAME }) {
             break Ok(());
         }
         let before = sound.len();
@@ -246,31 +258,43 @@ fn play(stop: &Stop, tune: &Tune, tell: &mut impl FnMut(State)) -> Result<()> {
         shown = settle(shown, levels(&sound));
         if shown.iter().any(|l| *l > 0) {
             heard = Instant::now();
-        } else if bars.is_none() {
+        } else if lamp.is_none() && screen.is_none() {
             continue;
         }
         if keyboard::is_paused() {
             continue;
         }
         if heard.elapsed() > QUIET {
-            if let Some(bars) = bars.take() {
-                finish(bars);
-            }
+            darken(&mut lamp);
+            lower(&mut screen);
             tell(State::Waiting);
             continue;
         }
-        if bars.is_none() {
-            bars = Some((Bars::open()?, Screen::start()));
+        let Tuned { bars, light, color, .. } = tuned();
+        // 하나를 꺼도 다른 하나는 계속 움직인다.
+        if !light {
+            darken(&mut lamp);
+        } else if lamp.is_none() {
+            match Bars::open() {
+                Ok(open) => lamp = Some(open),
+                Err(e) => break Err(e),
+            }
         }
-        if let Some((bars, screen)) = &bars {
+        if !bars {
+            lower(&mut screen);
+        }
+        let trouble = bars.then(|| {
+            let screen = screen.get_or_insert_with(Screen::start);
             *lock(&screen.levels) = shown;
-            bars.send(tuned().0, &shown)?;
-            tell(lock(&screen.trouble).clone().map_or(State::Playing, State::Stuck));
+            lock(&screen.trouble).clone()
+        }).flatten();
+        if let Some(Err(e)) = lamp.as_ref().map(|lamp| lamp.send(color, &shown)) {
+            break Err(e);
         }
+        tell(trouble.map_or(State::Playing, State::Stuck));
     };
-    if let Some(bars) = bars {
-        finish(bars);
-    }
+    darken(&mut lamp);
+    lower(&mut screen);
     result
 }
 

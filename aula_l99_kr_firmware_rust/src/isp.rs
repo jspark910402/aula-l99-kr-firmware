@@ -189,15 +189,16 @@ fn update<C: Channel>(isp: &mut Isp<C>, image: &[u8], force: bool, progress: Pro
     if pictures_only {
         progress("나머지 화면 확인 중", 35.0);
     } else {
+        // 앞부분(`ours`)의 표가 가리키는 그림을 먼저 넣는다.
         // 글자 그림은 원본에 없던 것이라 처음에는 모두 다르다. 화면이 많이 다른지 셀 때는 뺀다.
         places.extend(changed(isp, image, GLYPHS, &mut |x| progress("나머지 화면 확인 중", 20.0 + x * 3.0))?);
-        places.extend(ours);
         let mut rest = changed(isp, image, OURS..GLYPHS.start, &mut |x| progress("나머지 화면 확인 중", 23.0 + x))?;
         rest.extend(changed(isp, image, GLYPHS.end..MEDIA.start, &mut |x| progress("나머지 화면 확인 중", 24.0 + x * 5.0))?);
         rest.extend(changed(isp, image, MEDIA.end..PICTURES.start, &mut |x| progress("나머지 화면 확인 중", 29.0 + x * 6.0))?);
         rest.extend(changed(isp, image, PICTURES.end..image.len(), &mut |_| {})?);
         let many = rest.iter().map(Range::len).sum::<usize>() > MANY;
         places.extend(rest);
+        places.extend(ours);
         if many && !force {
             return Ok(Outcome::VeryDifferent(places.iter().map(Range::len).sum()));
         }
@@ -364,8 +365,11 @@ mod tests {
         assert_eq!(result.unwrap(), Outcome::Written(3 * BLOCK + END % BLOCK));
         let left: Vec<_> = (0..END).filter(|i| after.flash[*i] != IMAGE[*i]).collect();
         assert_eq!(left, [photo, gif], "사진과 GIF는 그대로다");
-        let last = after.pages().last().unwrap().len();
-        assert_eq!(last, END % PAGE + 12);
+        let pages = after.pages();
+        let end = pages.iter().max_by_key(|p| word(p, 1)).unwrap();
+        assert_eq!(end.len(), END % PAGE + 12);
+        // 그림을 가리키는 표는 앞부분에 있으므로 마지막에 넣는다.
+        assert!((word(pages.last().unwrap(), 1) as usize) < BLOCK);
         // 앞부분이 같아도 나머지가 망가졌으면 고친다. 블록 중간에서 끝나는 GIF 자리의 경계도 마찬가지다.
         for at in [OURS, GLYPHS.start - 1, GLYPHS.end - 1, GLYPHS.end, MEDIA.start - 1, MEDIA.end] {
             let (result, after) = run(keyboard(&[at]));

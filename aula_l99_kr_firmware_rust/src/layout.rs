@@ -1,5 +1,5 @@
 //! 제조사 원본 화면과 저장 공간의 자리.
-use crate::{modern, player, settings::Settings};
+use crate::{modern, player, scene, settings::Settings};
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
 use sha2::{Digest, Sha256};
@@ -57,6 +57,9 @@ pub fn compose(root: &Path, settings: &Settings, pictures: &[RgbaImage]) -> Resu
     let mut data = read_stock(root)?;
     modern::patch(&mut data, &settings.theme, &settings.layout)?;
     player::install(&mut data, &settings.theme)?;
+    if settings.theme.pixel {
+        scene::install(&mut data, root, &settings.theme, &settings.layout)?;
+    }
     modern::install(&mut data[BASE..BASE + CAPACITY], &settings.layout, pictures)?;
     Ok(data)
 }

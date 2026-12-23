@@ -51,6 +51,9 @@ pub struct Settings {
     pub layout: Home,
     #[serde(default)]
     pub theme: Theme,
+    /// 도트 테마로 바꾸기 전의 색. 되돌릴 때 쓴다.
+    #[serde(default)]
+    pub plain: Option<Theme>,
     #[serde(default)]
     pub keys: Keys,
     /// 바꾼 키. 키보드에서 읽어 올 수 없어 여기에만 있다.
@@ -66,7 +69,7 @@ const VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), keys: Keys::default(), keymap: Map::new(), macros: vec![], live: Live::default() }
+        Self { version: VERSION, rows: vec![Row::default(); SLOTS], home: vec![String::new(); MENU.len()], layout: Home::default(), theme: Theme::default(), plain: None, keys: Keys::default(), keymap: Map::new(), macros: vec![], live: Live::default() }
     }
 }
 

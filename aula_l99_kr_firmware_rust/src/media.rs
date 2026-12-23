@@ -147,6 +147,16 @@ fn quantize(pixels: &[u16]) -> Frame {
     Frame { palette, pixels: pixels.iter().map(|p| index[*p as usize]).collect() }
 }
 
+/// 화면이 보여 줄 수 있는 색으로 맞추고, 배경 압축에 맞게 256색까지 줄인다.
+pub(crate) fn reduce(im: &RgbaImage) -> RgbaImage {
+    let frame = quantize(&im.pixels().map(to565).collect::<Vec<_>>());
+    let mut colors = frame.pixels.iter().map(|i| to888(frame.palette[*i as usize]));
+    RgbaImage::from_fn(im.width(), im.height(), |_, _| {
+        let [r, g, b] = colors.next().unwrap_or_default();
+        Rgba([r, g, b, 255])
+    })
+}
+
 impl Frame {
     /// 줄여지면 (길이-1, 색 번호) 쌍으로, 아니면 색 번호를 그대로 저장한다.
     fn encode(&self) -> Vec<u8> {

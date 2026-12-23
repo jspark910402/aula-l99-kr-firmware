@@ -1,6 +1,7 @@
 //! 키보드에 넣은 그림을 이 PC에 보관한다. 키보드에서는 읽어 올 수 없어, 업데이터로 복구한 뒤 다시 넣을 때 쓴다.
-use crate::{layout::crc, media::Slot, settings::replace};
+use crate::{layout::crc, media::{Media, Slot}, settings::replace};
 use anyhow::{Context, Result, ensure};
+use image::RgbaImage;
 use std::{fs, path::{Path, PathBuf}};
 
 /// 작은 것부터 넣는다.
@@ -24,6 +25,13 @@ pub fn slots(root: &Path) -> Vec<Slot> {
 /// "배경, GIF"처럼 적은 이름.
 pub fn names(slots: &[Slot]) -> String {
     slots.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")
+}
+
+/// 편집기 미리보기에 깔 배경. 넣은 적이 없거나 읽을 수 없으면 없다.
+pub fn background(root: &Path) -> Option<RgbaImage> {
+    let content = fs::read(file(root, Slot::Background)).ok()?;
+    let pixels: Vec<u16> = content.get(15..)?.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+    (pixels.len() == 320 * 480).then(|| Media::Image(pixels).preview(0))
 }
 
 /// 하나라도 손상되었으면 아무것도 넣기 전에 알 수 있도록 한 번에 읽는다.

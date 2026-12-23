@@ -32,7 +32,7 @@ const HOME_AT: usize = BASE;
 const TILES_AT: usize = HOME_AT + home::BUDGET;
 const TILE_SIZE: usize = (TILE_W * TILE_H * 2) as usize;
 
-const PANEL_ICON: usize = STOCK_ICONS + 1;
+pub(crate) const PANEL_ICON: usize = STOCK_ICONS + 1;
 /// 버튼 순서(0~9, `/`, `.`)대로 이어진 그림 번호의 처음.
 const TILE_ICON: usize = STOCK_ICONS + 2;
 /// 화면이 보내는 숫자패드 코드. 원본의 숫자 키패드 화면(21번)에서 확인했다.
@@ -53,7 +53,7 @@ pub fn slot_position(slot: usize) -> (u32, u32) {
 }
 
 /// 제조사 배경과 같은 LT 압축: 256색 표와 (반복 횟수-1, 색 번호) 쌍.
-fn pack(im: &RgbaImage) -> Result<Vec<u8>> {
+pub(crate) fn pack(im: &RgbaImage) -> Result<Vec<u8>> {
     let values: Vec<u16> = im.pixels().map(|p| rgb565([p[0], p[1], p[2]])).collect();
     let mut colors = values.clone();
     colors.sort_unstable();
@@ -75,15 +75,30 @@ fn pack(im: &RgbaImage) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// `pack`이 만든 그림을 푼다.
+pub(crate) fn unpack(data: &[u8], at: usize) -> Option<RgbaImage> {
+    let head = data.get(at..at + 528)?;
+    if !head.starts_with(b"LT") || head[6] != 1 || head[15] != 1 {
+        return None;
+    }
+    let (w, h, len) = (u16_at(head, 2).ok()?, u16_at(head, 4).ok()?, u32_at(head, 12).ok()? & 0xff_ffff);
+    let runs = data.get(at + 528..at + 528 + len)?;
+    let mut colors = runs.chunks_exact(2).flat_map(|run| {
+        let c = u16_at(head, 16 + run[1] as usize * 2).unwrap_or(0) as u32;
+        std::iter::repeat_n([(c >> 11) * 255 / 31, (c >> 5 & 63) * 255 / 63, (c & 31) * 255 / 31, 255].map(|v| v as u8), run[0] as usize + 1)
+    });
+    Some(RgbaImage::from_fn(w as u32, h as u32, |_, _| Rgba(colors.next().unwrap_or([0, 0, 0, 255]))))
+}
+
 /// 부드러운 가장자리를 위해 버림 대신 반올림해 ARGB4444로 바꾼다.
-fn encode(im: &RgbaImage) -> Vec<u8> {
+pub(crate) fn encode(im: &RgbaImage) -> Vec<u8> {
     let mut im = im.clone();
     im.pixels_mut().for_each(|p| p.0 = p.0.map(|v| ((v as u32 + 8) / 17 * 17) as u8));
     pixels::encode(&im)
 }
 
 /// 버튼 아래에 보일 이름. 정하지 않았으면 실행 대상에서 따온다.
-fn label(row: &Row) -> String {
+pub(crate) fn label(row: &Row) -> String {
     let name = row.name.trim();
     if !name.is_empty() {
         return name.into();
@@ -181,7 +196,7 @@ fn page(data: &[u8], page: usize) -> Result<[Vec<u8>; 2]> {
 }
 
 /// 표시 요소를 하나씩 나눈다: 5바이트 머리(마지막이 길이)와 내용.
-fn elements(mut list: &[u8]) -> Result<Vec<&[u8]>> {
+pub(crate) fn elements(mut list: &[u8]) -> Result<Vec<&[u8]>> {
     let mut out = vec![];
     while !list.is_empty() {
         let len = 5 + (*list.get(4).context(MISMATCH)? & 0x7f) as usize;
@@ -334,7 +349,7 @@ pub fn patch(data: &mut [u8], theme: &Theme, home: &Home) -> Result<()> {
     }
 
     // 아래 막대: 같은 크기의 그림을 제자리에서 교체한다.
-    let art = [(0, BAR_ICON as usize, home::bar(theme, home)?), (1, BAR_ICON as usize, home::bar(theme, home)?)];
+    let art = [(0, BAR_ICON as usize, home::bar(theme, home, None)?), (1, BAR_ICON as usize, home::bar(theme, home, None)?)];
     for (bank, index, im) in &art {
         let row = table + (bank * ICONS + index) * 12;
         let at = u32_at(data, row)?;

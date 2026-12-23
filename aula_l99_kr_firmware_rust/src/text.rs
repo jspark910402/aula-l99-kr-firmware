@@ -34,7 +34,21 @@ pub fn draw_centered(im: &mut RgbaImage, text: &str, area: Area, color: [u8; 3])
 }
 
 /// `sizes`에서 들어가는 가장 큰 크기로 쓴다. 큰 것부터 적는다.
-pub fn draw_line(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: [u8; 3], sizes: &[i32]) -> Result<()> {
+pub fn draw_line(im: &mut RgbaImage, text: &str, area: Area, color: [u8; 3], sizes: &[i32]) -> Result<()> {
+    line(im, text, area, color, sizes, ("맑은 고딕", 600, ANTIALIASED_QUALITY))
+}
+
+/// 도트 글자로 한 줄을 가운데에 쓴다. 굴림의 16·12픽셀 글자는 점으로 그려져 있다.
+pub fn draw_dots(im: &mut RgbaImage, text: &str, area: Area, color: [u8; 3]) -> Result<()> {
+    draw_dots_in(im, text, area, color, &[16, 12])
+}
+
+/// 크기를 정해 도트 글자로 쓴다.
+pub fn draw_dots_in(im: &mut RgbaImage, text: &str, area: Area, color: [u8; 3], sizes: &[i32]) -> Result<()> {
+    line(im, text, area, color, sizes, ("굴림", 700, NONANTIALIASED_QUALITY))
+}
+
+fn line(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: [u8; 3], sizes: &[i32], (face, weight, quality): (&str, i32, FONT_QUALITY)) -> Result<()> {
     let mut chars: Vec<u16> = text.chars().filter(|c| !c.is_control()).collect::<String>().encode_utf16().collect();
     if chars.is_empty() {
         return Ok(());
@@ -50,10 +64,10 @@ pub fn draw_line(im: &mut RgbaImage, text: &str, (x, y, w, h): Area, color: [u8;
             let old = SelectObject(dc, (*bitmap).into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0xff_ffff));
-            let face = wide("맑은 고딕");
+            let face = wide(face);
             for &size in sizes {
-                let font = CreateFontW(-size, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
-                    CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, PCWSTR(face.as_ptr()));
+                let font = CreateFontW(-size, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                    CLIP_DEFAULT_PRECIS, quality, 0, PCWSTR(face.as_ptr()));
                 let previous = SelectObject(dc, font.into());
                 let mut extent = SIZE::default();
                 let _ = GetTextExtentPoint32W(dc, &chars, &mut extent);

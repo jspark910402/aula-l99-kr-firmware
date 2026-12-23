@@ -14,10 +14,13 @@ pub struct Theme {
     pub accent: Color,
     pub card: Color,
     pub background: Color,
+    /// 도트 테마(`pixel`).
+    #[serde(default)]
+    pub pixel: bool,
 }
 impl Default for Theme {
     fn default() -> Self {
-        Self { accent: ACCENTS[0], card: CARDS[0], background: BACKGROUNDS[0] }
+        Self { accent: ACCENTS[0], card: CARDS[0], background: BACKGROUNDS[0], pixel: false }
     }
 }
 
@@ -34,6 +37,11 @@ pub const BACKGROUNDS: [Color; 7] = [
 ];
 
 impl Theme {
+    /// 도트 테마의 처음 색: 노랑과 남색.
+    pub fn dots() -> Self {
+        Self { accent: ACCENTS[0], card: CARDS[2], background: BACKGROUNDS[2], pixel: true }
+    }
+
     /// 강조, 카드, 테두리, 구분선, 안쪽, 배경. 나머지 색은 카드색에서 정한다.
     fn roles(&self) -> [Color; 6] {
         let card = self.card;
@@ -132,7 +140,7 @@ mod tests {
 
     #[test]
     fn colors_go_where_they_should() {
-        let theme = Theme { accent: [1, 2, 3], card: [34, 51, 68], background: [9, 8, 7] };
+        let theme = Theme { accent: [1, 2, 3], card: [34, 51, 68], background: [9, 8, 7], pixel: false };
         let panel = theme.image("panel").unwrap();
         assert_eq!(panel.dimensions(), (320, 480));
         assert_eq!(panel.get_pixel(0, 479).0, [9, 8, 7, 255]);

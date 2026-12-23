@@ -1,5 +1,5 @@
 //! 제조사 원본 화면으로 새 디자인이 바꾸는 범위와 결과를 확인한다.
-use l99::{home::{self, Home}, media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, player::{self, GLYPHS}, theme::{self, Theme}, title, updater};
+use l99::{home::{self, Home}, media::{Frame, Media, Slot}, icons::{self, Source}, layout::{self, BASE, CAPACITY}, modern, pixels, settings::{Row, Settings}, player::{self, GLYPHS}, scene, theme::{self, Theme}, title, updater};
 use std::{fs, path::PathBuf, sync::LazyLock};
 
 /// 늘려서 옮긴 그림 표와 언어마다의 그림 수.
@@ -328,7 +328,7 @@ fn firmware_package_is_complete_and_remembered() {
     settings.rows = rows;
     settings.home[1] = l99::glyphs::id(0xE945, Some([68, 221, 221]));
     settings.home[10] = l99::glyphs::id(0xE99A, None);
-    settings.theme = Theme { accent: theme::ACCENTS[5], card: theme::CARDS[2], background: theme::BACKGROUNDS[2] };
+    settings.theme = Theme { accent: theme::ACCENTS[5], card: theme::CARDS[2], background: theme::BACKGROUNDS[2], pixel: false };
     let tiles = icons::pictures(temp, &settings).unwrap();
     let exe = updater::prepare(temp, &settings, &tiles).unwrap();
     assert!(exe.exists() && temp.join("update-package/platforms/qwindows.dll").exists());
@@ -372,7 +372,7 @@ fn themes_only_change_colors() {
     modern::patch(&mut plain, &Theme::default(), &Home::default()).unwrap();
     let table = TABLE;
     for (accent, card, background) in [(5, 2, 0), (0, 0, 2), (8, 6, 6)] {
-        let chosen = Theme { accent: theme::ACCENTS[accent], card: theme::CARDS[card], background: theme::BACKGROUNDS[background] };
+        let chosen = Theme { accent: theme::ACCENTS[accent], card: theme::CARDS[card], background: theme::BACKGROUNDS[background], pixel: false };
         let mut image = ORIGINAL.clone();
         modern::patch(&mut image, &chosen, &Home::default()).unwrap();
         assert!(image[BASE + CAPACITY..] == plain[BASE + CAPACITY..]);
@@ -397,6 +397,22 @@ fn themes_only_change_colors() {
                 assert!(image[row..row + 12] == plain[row..row + 12], "배경 {page}");
             }
         }
+    }
+}
+
+/// 도트 테마도 같은 자리에 들어가고, 아래 막대의 그림만 다르다.
+#[test]
+fn pixel_theme_fits_the_same_places() {
+    let [plain, dots] = [false, true].map(|pixel| {
+        let mut image = ORIGINAL.clone();
+        modern::patch(&mut image, &Theme { pixel, ..Theme::dots() }, &Home::default()).unwrap();
+        image
+    });
+    let (at, len, ..) = picture(&plain, TABLE + 560 * 12).unwrap();
+    assert!(plain[at..at + len] != dots[at..at + len]);
+    let other = picture(&plain, TABLE + (ICONS + 560) * 12).unwrap().0;
+    for (i, (a, b)) in plain.iter().zip(&dots).enumerate().filter(|(_, (a, b))| a != b) {
+        assert!((at..at + len).contains(&i) || (other..other + len).contains(&i), "{i:#x} {a} {b}");
     }
 }
 
@@ -447,7 +463,7 @@ fn music_screen_is_added() {
     if let Ok(path) = std::env::var("L99_TITLE") {
         let mut whole = image::RgbaImage::new(960, 480);
         for (n, (accent, background)) in [(0, 0), (3, 4), (5, 2)].into_iter().enumerate() {
-            let theme = Theme { accent: theme::ACCENTS[accent], card: theme::CARDS[0], background: theme::BACKGROUNDS[background] };
+            let theme = Theme { accent: theme::ACCENTS[accent], card: theme::CARDS[0], background: theme::BACKGROUNDS[background], pixel: false };
             let mut image = before.clone();
             player::install(&mut image, &theme).unwrap();
             let mut im = theme.image("music").unwrap();
@@ -471,5 +487,107 @@ fn music_screen_is_added() {
             pixels::over(&mut whole, &im, n as u32 * 320, 0);
         }
         whole.save(path).unwrap();
+    }
+}
+
+/// 압축한 배경을 규격대로 푼다.
+fn background(data: &[u8], row: usize) -> Option<image::RgbaImage> {
+    let (at, w, h) = (u32_at(data, row), u16s(&data[row + 4..row + 8])[0], u16s(&data[row + 4..row + 8])[1]);
+    let rgb = |c: u16| image::Rgba([((c >> 11) as u32 * 255 / 31) as u8, ((c >> 5 & 63) as u32 * 255 / 63) as u8, ((c & 31) as u32 * 255 / 31) as u8, 255]);
+    let colors: Vec<u16> = match data[row + 11] {
+        1 => u16s(&data[at..at + w as usize * h as usize * 2]),
+        3 => {
+            let palette = u16s(&data[at + 16..at + 528]);
+            assert!(data[at..].starts_with(b"LT") && u32_at(data, at + 8) == u32_at(data, row + 8) & 0xff_ffff);
+            data[at + 528..at + u32_at(data, at + 8)].chunks_exact(2).flat_map(|r| std::iter::repeat_n(palette[r[1] as usize], r[0] as usize + 1)).collect()
+        }
+        _ => return None,
+    };
+    assert_eq!(colors.len(), w as usize * h as usize);
+    Some(image::RgbaImage::from_fn(w as u32, h as u32, |x, y| rgb(colors[(y * w as u32 + x) as usize])))
+}
+
+/// 도트 테마의 안쪽 화면은 새 자리와 정해진 표만 쓰고, 누르는 일은 그대로다.
+/// `L99_SCENES`에 파일 이름을 주면 키보드에 들어갈 내용을 화면마다 그려 저장한다. `L99_SCENE_ROOT`는 이미지가 있는 폴더다.
+#[test]
+fn pixel_scenes_replace_every_inner_screen() {
+    let from = std::env::var("L99_SCENE_ROOT").map_or_else(|_| root(), PathBuf::from);
+    let theme = Theme::dots();
+    let mut before = ORIGINAL.clone();
+    modern::patch(&mut before, &theme, &Home::default()).unwrap();
+    player::install(&mut before, &theme).unwrap();
+    let mut image = before.clone();
+    scene::install(&mut image, &from, &theme, &Home::default()).unwrap();
+    let (pages, backs, table, total) = (u32_at(&image, 8), u32_at(&image, 0x20), u32_at(&image, 0x30), u32_at(&image, 0x34));
+    assert!(image[..0x100] == before[..0x100]);
+    assert!(image[layout::OURS..scene::PLACE.start] == before[layout::OURS..scene::PLACE.start] && image[scene::PLACE.end..] == before[scene::PLACE.end..]);
+    assert!(scene::install(&mut image.clone(), &from, &theme, &Home::default()).is_err(), "두 번 넣지 않는다");
+
+    let mut sheet = image::RgbaImage::from_pixel(328 * 7, 488 * 3, image::Rgba([90, 90, 90, 255]));
+    for (n, page) in [4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30, 19, 21, 22, 23, 6, 7, 27, 2].into_iter().enumerate() {
+        let row = pages + page * 12;
+        let mut screen = background(&image, backs + page * 12).unwrap_or_else(|| image::RgbaImage::from_pixel(320, 480, image::Rgba([60, 120, 160, 255])));
+        let mut draw = |icon: usize, x: u32, y: u32, fresh: bool| {
+            let (at, len, w, h) = picture(&image, table + (total + icon) * 12).unwrap();
+            assert!(x + w as u32 <= screen.width() && y + h as u32 <= screen.height(), "{page} {icon}");
+            assert!(!fresh || scene::PLACE.contains(&at), "{page}번 화면의 {icon}번 그림을 바꾸지 않았다");
+            pixels::over(&mut screen, &pixels::decode(&image[at..at + len], w as u32, h as u32), x, y);
+        };
+        let mut rest = list(&image, row);
+        while !rest.is_empty() {
+            let (one, next) = rest.split_at(5 + (rest[4] & 0x7f) as usize);
+            let v = u16s(&one[5..one.len() - (one.len() - 5) % 2]);
+            // 상태 표시줄의 작은 그림과 노래 제목의 글자 칸은 도트 테마에서도 그대로다.
+            if one[0] == 3 && v[3] < 600 && v[3] > 21 {
+                draw(v[3] as usize, v[1] as u32, v[2] as u32, ![310, 312, 313].contains(&v[3]) && v[3] < 569);
+            } else if one[0] == 3 && v[3] as usize >= total - 3 * 19 {
+                draw(v[3] as usize + 12, v[1] as u32, v[2] as u32, false);
+            }
+            rest = next;
+        }
+        let (mut rest, mut old) = (list(&image, row + 6), list(&before, row + 6));
+        assert_eq!(rest.len(), old.len());
+        while !rest.is_empty() {
+            let size = 3 + (rest[2] & 0x7f) as usize;
+            let (one, was) = (&rest[..size], &old[..size]);
+            if size == 19 {
+                let v = u16s(&one[3..]);
+                assert!(one[11..] == was[11..] && one[..3] == was[..3]);
+                assert!(one[3..11] == was[3..11] || page == 30 && [208, 209].contains(&v[5]));
+                if v[5] < 600 {
+                    draw(v[5] as usize, v[0] as u32, v[1] as u32, true);
+                }
+            } else {
+                let changed = one.iter().zip(was).filter(|(a, b)| a != b).count();
+                assert!(changed == 0 || page == 17 && one[0] == 4 && changed == 1);
+                let v = u16s(&one[3..11]);
+                if one[0] == 4 {
+                    draw(v[2] as usize, v[0] as u32, v[1] as u32, true);
+                }
+            }
+            (rest, old) = (&rest[size..], &old[size..]);
+        }
+        pixels::over(&mut sheet, &screen, n as u32 % 7 * 328, n as u32 / 7 * 488);
+    }
+    let last = (scene::PLACE).rev().find(|at| image[*at] != 0).unwrap();
+    println!("안쪽 화면 그림 {:.1} MB", (last - scene::PLACE.start) as f64 / (1 << 20) as f64);
+    if let Ok(path) = std::env::var("L99_SCENES") {
+        sheet.save(path).unwrap();
+    }
+}
+
+/// 미리보기는 키보드에 들어가는 그림으로 그린다.
+#[test]
+fn pixel_previews_are_drawn() {
+    let from = std::env::var("L99_SCENE_ROOT").map_or_else(|_| root(), PathBuf::from);
+    let mut sheet = image::RgbaImage::new(328 * 6, 480);
+    for (n, name) in ["settings", "lighting", "calculator", "music", "live", "panel"].into_iter().enumerate() {
+        let im = scene::preview(&from, &Theme::dots(), name).unwrap();
+        assert_eq!(im.dimensions(), (320, 480));
+        assert!(im.pixels().all(|p| p[3] == 255));
+        pixels::over(&mut sheet, &im, n as u32 * 328, 0);
+    }
+    if let Ok(path) = std::env::var("L99_PREVIEWS") {
+        sheet.save(path).unwrap();
     }
 }

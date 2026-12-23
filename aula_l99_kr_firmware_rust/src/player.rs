@@ -12,7 +12,7 @@ use image::{Rgba, RgbaImage};
 use std::{ops::Range, sync::{Mutex, MutexGuard}, time::{Duration, Instant}};
 
 /// 원본의 음악 화면과 화면 수.
-const STOCK_PAGE: usize = 18;
+pub(crate) const STOCK_PAGE: usize = 18;
 const STOCK_PAGES: usize = 30;
 /// 새 음악 화면의 번호.
 pub const PAGE: usize = STOCK_PAGES;
@@ -54,6 +54,9 @@ pub const LEVELS: usize = BARS * PARTS;
 
 /// 아래에서 `part`번째 토막에 막대가 그 토막의 바닥부터 `filled`만큼 올라온 그림.
 fn tile(theme: &Theme, part: usize, filled: usize) -> RgbaImage {
+    if theme.pixel {
+        return blocks(theme, part, filled);
+    }
     let (radius, base) = (TILE_W as f32 / 2.0, part * TILE_H);
     let full = filled == (STATES - 1) * STEP;
     let top = if full { TALL + TILE_H } else { base + filled } as f32;
@@ -68,6 +71,32 @@ fn tile(theme: &Theme, part: usize, filled: usize) -> RgbaImage {
         let [r, g, b] = std::array::from_fn(|c| (theme.accent[c] as f32 * share + theme.card[c] as f32 * (1.0 - share)).round() as u8);
         Rgba([r, g, b, (alpha * 255.0).round() as u8])
     })
+}
+
+/// 도트 테마의 막대: 칸이 아래부터 초록, 노랑, 빨강으로 켜진다.
+fn blocks(theme: &Theme, part: usize, filled: usize) -> RgbaImage {
+    const BLOCK: usize = 9;
+    const EACH: usize = TILE_H / BLOCK;
+    RgbaImage::from_fn(TILE_W as u32, TILE_H as u32, |_, y| {
+        let up = TILE_H - 1 - y as usize;
+        let (block, inside) = (up / BLOCK, up % BLOCK);
+        let [r, g, b] = if inside >= BLOCK - 2 {
+            theme.card
+        } else if filled < block * BLOCK + BLOCK / 2 {
+            theme.card.map(|v| v + 17)
+        } else {
+            match part * EACH + block { 0..9 => [85, 187, 85], 9..14 => theme.accent, _ => [221, 68, 68] }
+        };
+        Rgba([r, g, b, 255])
+    })
+}
+
+/// 미리보기에 막대를 그린다.
+pub(crate) fn draw_bars(theme: &Theme, im: &mut RgbaImage, levels: &[u8; BARS]) {
+    for (i, state) in heights(levels).into_iter().enumerate() {
+        let (bar, part) = (i / PARTS, i % PARTS);
+        pixels::over(im, &tile(theme, part, state as usize * STEP), (BAR_LEFT + bar * BAR_PITCH) as u32, (BAR_BOTTOM - (part + 1) * TILE_H) as u32);
+    }
 }
 
 /// 막대 높이(0~100)를 토막마다의 그림 번호로 바꾼다. 소리가 없어도 동그란 점은 남는다.

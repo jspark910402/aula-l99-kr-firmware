@@ -1,5 +1,5 @@
 //! 버튼과 홈 메뉴에 들어갈 그림을 고른다.
-use crate::{glyphs, home, launch::Target, modern, pixels, settings::{KEYS, Row, Settings}, text::dib_header, theme::Theme, wide};
+use crate::{glyphs, home, launch::Target, modern, pixel, pixels, settings::{KEYS, Row, Settings}, text::dib_header, theme::Theme, wide};
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
 use std::path::Path;
@@ -42,7 +42,7 @@ fn brightness(im: &RgbaImage) -> Option<u64> {
 }
 
 /// 사용자가 고른 그림. 사진처럼 큰 파일은 미리 줄이고, 회전 정보는 적용한다.
-fn picture_file(path: &Path) -> Result<RgbaImage> {
+pub(crate) fn picture_file(path: &Path) -> Result<RgbaImage> {
     const LARGEST: u32 = 8192;
     let name = path.display();
     let mut reader = ImageReader::open(path).with_context(|| format!("아이콘 파일이 없습니다: {name}"))?.with_guessed_format()?;
@@ -95,7 +95,7 @@ pub fn source(root: &Path, theme: &Theme, row: &Row) -> Result<Source> {
     let chosen = row.icon.as_str();
     if glyphs::is_id(chosen) {
         let (code, tint) = glyphs::parse(chosen).context("고른 아이콘을 알 수 없습니다. 다시 골라 주세요.")?;
-        return Ok(Source::Image(glyphs::draw(code, tint.unwrap_or(theme.accent), 44)?));
+        return Ok(Source::Image(glyphs::draw(code, tint.unwrap_or(if theme.pixel { pixel::INK } else { theme.accent }), 44)?));
     }
     if !chosen.is_empty() {
         return picture_file(&root.join(chosen)).map(Source::Image);
@@ -111,13 +111,18 @@ pub fn source(root: &Path, theme: &Theme, row: &Row) -> Result<Source> {
 
 /// 버튼 그림. 키보드에 기록되는 것과 같다.
 pub fn render(root: &Path, theme: &Theme, row: &Row) -> Result<RgbaImage> {
-    modern::tile(theme, row, &source(root, theme, row)?)
+    let icon = source(root, theme, row)?;
+    if theme.pixel { pixel::tile(theme, row, &icon, pixel::own(root, pixel::BALL)?) } else { modern::tile(theme, row, &icon) }
 }
 
 /// 고른 홈 메뉴 아이콘. 고르지 않은 자리는 `Empty`.
 pub fn home_sources(root: &Path, theme: &Theme, icons: &[String]) -> Result<Vec<Source>> {
     icons.iter().zip(home::MENU)
-        .map(|(icon, name)| source(root, theme, &Row { icon: icon.clone(), ..Default::default() }).with_context(|| format!("홈 메뉴 {name}")))
+        .map(|(icon, name)| match pixel::own(root, name) {
+            Ok(Some(picture)) if theme.pixel => Ok(Source::Image(picture)),
+            Err(e) if theme.pixel => Err(e),
+            _ => source(root, theme, &Row { icon: icon.clone(), ..Default::default() }).with_context(|| format!("홈 메뉴 {name}")),
+        })
         .collect()
 }
 

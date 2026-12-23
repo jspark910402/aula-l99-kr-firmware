@@ -13,7 +13,7 @@ use image::{Rgba, RgbaImage};
 use l99::{
     cut::Cut,
     live, monitor::Load, music, title, weather::{self, SKIES},
-    deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel,
+    deck::{Deck, Signal}, desktop, glyphs, home::{self, BAR, COLUMNS, Home, MENU}, icons, isp, keep, keyboard, keymap::{self, Bind}, launch::{self, Target}, macros::{self, Macro, PLAYS, Play, Recorder}, media::{self, Fit, Media, Slot}, modern, panel, pixel, scene,
     settings::{self, KEYS, Keys, Row, SLOTS, Settings, app_root},
     text::fill_rounded, theme::{self as palette, Color}, updater, wide,
 };
@@ -61,6 +61,8 @@ const PAGE_HOME: i32 = 131;
 const PAGE_THEME: i32 = 132;
 const THEME_RESET: i32 = 133;
 const PAGE_LIGHT: i32 = 134;
+const PIXEL: i32 = 138;
+const PIXEL_FOLDER: i32 = 139;
 const PAGE_KEYS: i32 = 135;
 const PAGE_LIVE: i32 = 136;
 const PAGE_MACRO: i32 = 137;
@@ -135,7 +137,7 @@ const ALL: &[Page] = &[Page::Deck, Page::Home, Page::Theme, Page::Screen, Page::
 const VIEWS: [&str; 7] = ["home", "panel", "settings", "lighting", "calculator", "music", "live"];
 /// 테마 색 세 줄의 제목과 고를 수 있는 색.
 const SWATCHES: [(&str, &[Color]); 3] = [("강조색", &palette::ACCENTS), ("카드색", &palette::CARDS), ("배경색", &palette::BACKGROUNDS)];
-const CONTROLS: [(i32, &[Page], &str, Area); 72] = [
+const CONTROLS: [(i32, &[Page], &str, Area); 74] = [
     (PAGE_HOME, ALL, "홈 메뉴", (-94, 20, 84, 42)),
     (PAGE_DECK, ALL, "바로가기", (-94, 70, 84, 42)),
     (PAGE_THEME, ALL, "테마", (-94, 120, 84, 42)),
@@ -177,6 +179,8 @@ const CONTROLS: [(i32, &[Page], &str, Area); 72] = [
     (VIEW + 4, THEME, "계산기", (676, 346, 52, 36)),
     (VIEW + 5, THEME, "음악", (736, 346, 52, 36)),
     (VIEW + 6, THEME, "실시간", (796, 346, 52, 36)),
+    (PIXEL, THEME, "도트 테마", (640, 58, 104, 34)),
+    (PIXEL_FOLDER, THEME, "이미지 폴더", (752, 58, 116, 34)),
     (THEME_RESET, THEME, "기본 색으로", (396, 540, 110, 38)),
     (NAME, DECK, "", (426, 185, 412, 22)),
     (TARGET, DECK, "", (426, 257, 310, 22)),
@@ -539,6 +543,36 @@ impl App {
         self.set_status("색을 다 고른 뒤 키보드에 적용을 누르세요.");
     }
 
+    /// 도트 테마를 켜고 끈다. 끄면 전에 쓰던 색으로 돌아간다.
+    fn toggle_pixel(&self) {
+        let theme = {
+            let mut model = self.model.borrow_mut();
+            if model.theme.pixel {
+                model.plain.take().unwrap_or_default()
+            } else {
+                model.plain = Some(model.theme);
+                // 도감 순서로 보이도록 화면과 조명이 나란하면 자리를 바꾼다.
+                if let Some(at) = model.layout.order.windows(2).position(|two| two == [1, 2]) {
+                    model.layout.order.swap(at, at + 1);
+                }
+                palette::Theme::dots()
+            }
+        };
+        self.set_theme(theme);
+        self.update_send();
+    }
+
+    fn open_pixel_folder(&self) {
+        let folder = pixel::folder(&self.root);
+        let opened = std::fs::create_dir_all(&folder).map_err(Into::into)
+            .and_then(|()| Target::parse(&folder.to_string_lossy()))
+            .and_then(|target| target.map_or(Ok(()), |target| launch::open(&target)));
+        match opened {
+            Ok(()) => self.set_status(format!("설정.png, 음악.png처럼 메뉴 이름으로 넣으세요. 바로가기 장식은 {}.png, 안쪽 화면은 {}.png입니다. 넣은 뒤 이 창을 누르면 보입니다.", pixel::BALL, pixel::BACKDROP)),
+            Err(e) => self.error("폴더를 열지 못했습니다", &e),
+        }
+    }
+
     fn swatch_area(line: usize, i: usize) -> Area {
         (416 + 46 * i as i32, 140 + 68 * line as i32, 34, 34)
     }
@@ -554,11 +588,12 @@ impl App {
 
     fn update_edit(&self) {
         set_text(self.control(RESET), if self.page.get() == Page::Home { "기본" } else { "자동" });
+        set_text(self.control(PIXEL), &pixel::name(&self.root));
     }
 
     fn compose_home(&self) -> Result<RgbaImage> {
         let (theme, layout, icons) = { let m = self.model.borrow(); (m.theme, m.layout.clone(), m.home.clone()) };
-        home::screen(&theme, &layout, &icons::home_sources(&self.root, &theme, &icons)?)
+        home::screen(&theme, &layout, &icons::home_sources(&self.root, &theme, &icons)?, keep::background(&self.root), pixel::own(&self.root, pixel::ALARM)?.as_ref())
     }
 
     fn choose_image(&self) {
@@ -716,7 +751,7 @@ impl App {
             slots if slots.is_empty() => String::new(),
             slots => format!(" 이 편집기로 넣은 그림({})은 끝난 뒤 다시 넣을 수 있습니다.", keep::names(&slots)),
         };
-        let text = format!("키보드에 적용으로 고쳐지지 않을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.{kept}\n\n업데이터가 열리면 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끈 다음 Start를 누르세요. OK가 보일 때까지 케이블을 빼지 마세요.{}", self.wrong_target());
+        let text = format!("키보드에 적용으로 고쳐지지 않을 때 씁니다. 10분쯤 걸리고 키보드에 넣어 둔 사진, GIF, 배경은 지워질 수 있습니다.{kept}\n\n먼저 키보드를 USB 모드로 두고 Fn+스페이스를 5초쯤 눌러 화면을 끄세요. 그다음 업데이터를 열어 Start를 누르고, OK가 보일 때까지 케이블을 빼지 마세요. 실패해도 OK가 나올 수 있으니 끝나면 키보드 화면을 꼭 확인하세요.{}", self.wrong_target());
         if ask(self.hwnd, "제조사 업데이터로 화면 전체를 다시 넣을까요?", &text, &["업데이터 열기"]).is_none() {
             return;
         }
@@ -751,10 +786,19 @@ impl App {
     }
 
     fn open_updater(&self, exe: &Path) -> Result<()> {
-        let process = run_updater(exe)?.0 as isize;
+        // 음악 막대와 노래 제목이 연결을 잡고 있으면 업데이터의 Start를 누를 수 없다. 먼저 놓는다.
         self.updater.set(true);
         keyboard::pause(true);
-        self.set_status("화면을 끄고(Fn+스페이스 5초) 업데이터의 Start를 누르세요. OK가 보이면 업데이터를 닫고 키보드를 껐다 켜세요.");
+        l99::player::release();
+        let process = match run_updater(exe) {
+            Ok(process) => process.0 as isize,
+            Err(e) => {
+                self.updater.set(false);
+                keyboard::pause(false);
+                return Err(e);
+            }
+        };
+        self.set_status("업데이터의 Start를 누르세요. Start가 회색이면 화면이 꺼졌는지 보고 업데이터를 닫았다 다시 여세요.");
         let poster = self.poster();
         std::thread::spawn(move || {
             let _awake = KeepAwake::new();
@@ -811,6 +855,7 @@ impl App {
             (RESTORE, !keep::slots(&self.root).is_empty()),
             (CROP, self.media_path.borrow().is_some()),
             (HIDE, self.menu.get() != home::SETTINGS),
+            (PIXEL_FOLDER, self.model.borrow().theme.pixel),
             (SEND_LIGHT, true),
             (SEND_MAP, true),
             (SEND_POWER, keys.sleep.is_some() && keys.response.is_some()),
@@ -1382,7 +1427,7 @@ impl App {
                 self.updater.set(false);
                 keyboard::pause(self.busy.get());
                 self.connect();
-                self.set_status("업데이터를 닫았습니다. OK를 봤다면 키보드를 껐다 켜세요. 새 화면이 나옵니다.");
+                self.set_status("업데이터를 닫았습니다. 키보드를 껐다 켜서 새 화면이 나오는지 확인하세요. 실패해도 OK가 나올 수 있습니다.");
                 if !keep::slots(&self.root).is_empty() {
                     self.show();
                     self.restore(true);
@@ -1582,7 +1627,12 @@ impl App {
                 self.arrange(|layout| layout.order.retain(|i| *i != menu || menu == home::SETTINGS));
             }
             LAYOUT_RESET => self.arrange(|layout| *layout = Home::default()),
-            THEME_RESET => self.set_theme(Default::default()),
+            THEME_RESET => {
+                let pixel = self.model.borrow().theme.pixel;
+                self.set_theme(if pixel { palette::Theme::dots() } else { Default::default() });
+            }
+            PIXEL => self.toggle_pixel(),
+            PIXEL_FOLDER => self.open_pixel_folder(),
             _ if (VIEW..VIEW + VIEWS.len() as i32).contains(&id) => {
                 self.view.set((id - VIEW) as usize);
                 self.redraw(SCREEN);
@@ -1636,8 +1686,14 @@ impl App {
         self.model.borrow().layout.order.iter().copied().find(|i| self.theme.borrow().contains(self.menu_area(*i), x, y))
     }
 
+    /// 안쪽 화면의 미리보기.
+    fn theme_image(&self, name: &str) -> Result<RgbaImage> {
+        let theme = self.model.borrow().theme;
+        if theme.pixel { scene::preview(&self.root, &theme, name) } else { theme.image(name) }
+    }
+
     fn compose_screen(&self) -> Result<RgbaImage> {
-        let mut screen = self.model.borrow().theme.image("panel")?;
+        let mut screen = self.theme_image("panel")?;
         for (slot, tile) in self.tiles.borrow().iter().enumerate() {
             if let Some(tile) = tile {
                 let (x, y) = modern::slot_position(slot);
@@ -1789,7 +1845,7 @@ impl App {
         match VIEWS[self.view.get()] {
             "home" => self.compose_home(),
             "panel" => self.compose_screen(),
-            name => self.model.borrow().theme.image(name),
+            name => self.theme_image(name),
         }
     }
 
@@ -1797,7 +1853,7 @@ impl App {
         let view = self.compose_view();
         let theme = self.theme.borrow();
         theme.text(dc, Font::Title, FG, (396, 22, 472, 36), "테마", DT_LEFT);
-        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "키보드 화면 전체의 색을 바꿉니다.", DT_LEFT);
+        theme.text(dc, Font::Body, MUTED, (396, 62, 472, 24), "키보드 화면 전체를 바꿉니다.", DT_LEFT);
         for (line, (name, _)) in SWATCHES.iter().enumerate() {
             theme.text(dc, Font::Small, MUTED, (416, 114 + 68 * line as i32, 432, 20), name, DT_LEFT);
         }
@@ -1888,7 +1944,7 @@ impl App {
     }
 
     fn paint_live(&self, dc: HDC) {
-        let view = self.model.borrow().theme.image("live");
+        let view = self.theme_image("live");
         let live = self.model.borrow().live.clone();
         let report = self.report.borrow();
         let theme = self.theme.borrow();
@@ -2034,6 +2090,7 @@ impl App {
                 TO_GIF => self.media_slot.get() == Slot::Gif,
                 FILL => self.fit.get() == Fit::Fill,
                 CONTAIN => self.fit.get() == Fit::Contain,
+                PIXEL => self.model.borrow().theme.pixel,
                 _ => false,
             },
             check: (id == AUTOSTART).then(|| self.autostart.get()),
@@ -2074,6 +2131,13 @@ impl App {
             // 다른 창으로 넘어가면 그 창에 입력할 수 있게 녹화를 끝낸다.
             WM_ACTIVATE if wparam.0 & 0xffff == 0 => {
                 self.stop_recording();
+                return None;
+            }
+            // 이미지 폴더에 넣고 돌아왔을 수 있다.
+            WM_ACTIVATE if self.model.try_borrow().is_ok_and(|m| m.theme.pixel) => {
+                self.refresh_all();
+                self.home_changed();
+                self.update_edit();
                 return None;
             }
             WM_COMMAND => self.command((wparam.0 & 0xffff) as i32, (wparam.0 >> 16) as u32),

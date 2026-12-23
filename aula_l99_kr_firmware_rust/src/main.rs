@@ -157,6 +157,7 @@ const CONTROLS: [(i32, &[Page], &str, Area); 81] = [
     (PAGE_KEYS, ALL, "키 설정", (-94, 270, 84, 42)),
     (PAGE_MACRO, ALL, "매크로", (-94, 320, 84, 42)),
     (PAGE_LIVE, ALL, "실시간", (-94, 370, 84, 42)),
+    (AUTOSTART, ALL, "부팅 시 자동 실행", (20, 544, 150, 30)),
     (MACRO_NAME, MACRO, "", (426, 147, 412, 22)),
     (RECORD, MACRO, "녹화 시작", (416, 186, 104, 34)),
     (UNDO, MACRO, "마지막 키 지우기", (528, 186, 122, 34)),
@@ -179,8 +180,8 @@ const CONTROLS: [(i32, &[Page], &str, Area); 81] = [
     (TITLE_ON, LIVE, "보여 주기", (758, 336, 90, 34)),
     (KEY_OFF, REMAP, "사용 안 함", (652, 312, 104, 32)),
     (KEY_DEFAULT, REMAP, "원래대로", (764, 312, 104, 32)),
-    (KEY_IMPORT, REMAP, "AULA 설정 가져오기", (20, 734, 170, 38)),
-    (KEY_CLEAR, REMAP, "모두 원래대로", (200, 734, 130, 38)),
+    (KEY_IMPORT, REMAP, "AULA 설정 가져오기", (408, 734, 170, 38)),
+    (KEY_CLEAR, REMAP, "모두 원래대로", (588, 734, 130, 38)),
     (SEND_MAP, REMAP, "키 설정 적용", (728, 734, 140, 38)),
     (SEND_POWER, LIGHT, "절전·응답 속도 적용", (396, 540, 170, 38)),
     (SEND_LIGHT, LIGHT, "조명 적용", (728, 540, 140, 38)),
@@ -211,7 +212,6 @@ const CONTROLS: [(i32, &[Page], &str, Area); 81] = [
     (HIDE, HOME, "홈에서 빼기", (748, 324, 100, 36)),
     (LAYOUT_RESET, HOME, "기본 배열로", (396, 540, 110, 38)),
     (TEST, DECK, "실행해 보기", (748, 324, 100, 36)),
-    (AUTOSTART, DECK, "Windows 시작 시 자동 실행 (트레이에서 시작)", (396, 412, 472, 30)),
     (CONNECT, DECK, "연결 켜기", (396, 540, 104, 38)),
     (BACKUP, DESIGN, "설정 백업", (514, 540, 84, 38)),
     (APPLY_ALL, DESIGN, "업데이터로 복구", (606, 540, 130, 38)),
@@ -1180,8 +1180,12 @@ impl App {
         self.apply(false);
     }
 
-    /// 화면 메뉴의 버튼 자리. 켤 때를 고르면 고를 것이 한 줄 펼쳐지고 그 아래가 밀린다.
+    /// 메뉴에 따라 옮겨지는 버튼의 자리. 켤 때를 고르면 고를 것이 한 줄 펼쳐지고 그 아래가 밀린다.
     fn place(&self, id: i32, (x, y, w, h): Area) -> Area {
+        if id == AUTOSTART {
+            // 모든 메뉴의 왼쪽 아래. 아래쪽 버튼들과 높이를 맞춘다.
+            return (x, if self.page.get() == Page::Keys { 738 } else { y }, w, h);
+        }
         let down = if self.for_boot.get().is_some() && matches!(id, PICK | FILL | CONTAIN | CROP) { BOOT_DROP } else { 0 };
         (x, y + down, w, h)
     }
@@ -2571,7 +2575,8 @@ impl App {
             WM_PAINT => paint_buffered(self.hwnd, |dc, w, h| self.paint(dc, w, h)),
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_DRAWITEM => self.draw_button(unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) }),
-            WM_CTLCOLOREDIT => return Some(self.theme.borrow().edit_colors(HDC(wparam.0 as _))),
+            // 쓸 수 없는 입력 칸은 STATIC으로 묻는다.
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => return Some(self.theme.borrow().edit_colors(HDC(wparam.0 as _))),
             WM_CTLCOLORBTN => {
                 let id = unsafe { GetDlgCtrlID(HWND(lparam.0 as _)) };
                 return Some(self.theme.borrow().button_back(on_panel(id)));
